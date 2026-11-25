@@ -11,7 +11,9 @@ comes with a set of its brushes (Pencil, Brush, Watercolour, Acrylic, Blender, E
 - **Linear light, and OKLab.** The colours the app hands over (sRGB) go through the sRGB transfer
   both ways, and the mixing maths — the reservoir, the pickup, the deposit — works on linear RGB,
   mixed in OKLab. This is why SAI's blending stays clean where an sRGB engine turns grey, and why
-  blue and red make a vivid purple that a plain linear mix would darken.
+  blue and red make a vivid purple that a plain linear mix would darken. The mixes keep their
+  chroma: each leans a fifth past itself away from grey, so blending two colours never washes
+  them out towards grey.
 - **A wet reservoir, as SAI's is.** Each brush holds a colour of its own. Where there is paint
   under the dab, what the canvas and the foreground colour make together (`Blending` says how
   much of each: at 100% blending the brush paints the canvas's colour alone, at 0% its own) is
@@ -21,12 +23,14 @@ comes with a set of its brushes (Pencil, Brush, Watercolour, Acrylic, Blender, E
   colour mixed at an edge follows the brush out of it. What a dab reads of the canvas is the
   canvas as it was before the dab laid over it: the dab's own paint is taken back out of what is
   told, so a stroke dragging over its own work keeps mixing with what lies under it.
-- **Pressure maps the mixing.** `Blending`, `Dilution` and `Persistence` each go through a
-  pressure curve of the brush's own: a light touch blends more and lays less, a heavy one
-  deposits clean, as SAI's watercolour does. The curves are points from 0 to 1 across and up,
-  kept with the brush.
-- **Dilution.** The one gate on painting where there is no paint: 0 lays at the brush's full
-  ink over blank canvas, 100 lays nothing there at all. Over paint it does nothing, as in SAI.
+- **Pressure maps the mixing.** `Blending` and `Dilution` each go through a pressure curve of the
+  brush's own, and the ones the brush starts with lean backwards: a light touch blends more of
+  the canvas in and lays less, a heavy one deposits the brush's own colour clean, as SAI's
+  watercolour does. `Persistence` starts flat (it does not follow the hand). The curves are
+  points from 0 to 1 across and up, kept with the brush.
+- **Dilution.** It waters the deposit everywhere: 0 lays the brush's full ink, 100 lays hardly
+  anything at all, over paint as over blank canvas — a watery brush lays thin and wet, a dry one
+  lays its ink, and a dragging one carries what it crosses but lays less of it the wetter it is.
 - **Pressure.** A pen's pressure maps the dab's size by `min_size + (1 − min_size) · p^0.85` and
   its ink by `min_density + (1 − min_density) · p^1.15`. A finger's or a mouse's has none, so one
   is made of how fast the hand goes (slow presses full, fast strokes taper thinner), as the studio
@@ -40,9 +44,9 @@ comes with a set of its brushes (Pencil, Brush, Watercolour, Acrylic, Blender, E
   fuller the dab's ink is.
 - **Drag, like real paint.** Where the brush drags (its `Drag`), its dabs move the paint: each dab
   carries what the canvas held a little way back along the path as the stroke found it — the paint
-  the brush picked up as it came — laid whole over what is there, so what it drags travels with it
-  and trails out of the paint it crossed, and its own colour mixes into what it carries by how
-  much it drags. What the carry picks up is softened by `Blur`.
+  the brush picked up as it came — laid over what is there as much as the deposit says, so what
+  it drags travels with it and trails out of the paint it crossed, and its own colour mixes into
+  what it carries by how much it drags. What the carry picks up is softened by `Blur`.
 - **Wet paint.** Where a dragging brush keeps its paint wet (`Keep wet`), its strokes keep what
   they lay with the layer between strokes, so paint piles up and the strokes after meet it, and
   it dries only when another operation touches the layer.
@@ -63,7 +67,10 @@ own for a brush this engine draws) shows the brush's settings as this page names
 and min density, hardness, blending, dilution, persistence, grain, drag and blur, the stabiliser,
 the paint mode, whether it erases, whether its paint stays wet between strokes, and how many
 questions each dab asks of what lies under it. Each change is written back to the brush and draws
-from the next stroke on, and the last row puts the brush back as the studio found it.
+from the next stroke on, and the last row puts the brush back as the studio found it. The dabs'
+tip is the brush's own (its hardness profile) unless a picture was picked for it: **Tip picture**
+on the plugin's card takes a PNG or JPG whose grey is how much each part of the dab paints, kept
+with the one brush the studio is editing, so each brush can have a tip of its own.
 
 ## What the app hands it
 

@@ -2596,6 +2596,344 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The wet settings changed in the brush's data reach the stroke (a probe for the studio's
+    /// rows not reaching it).
+    #[test]
+    fn sai_data_blending_change_reaches_the_stroke() {
+        use crate::{PenSample, PointerKind};
+        let Some(s) = crate::tests::session(400, 400) else { return };
+        let packed = crate::bundled::BUNDLED.iter().find(|(n, _)| *n == "sai-wet-mix").unwrap().1;
+        let dir = std::env::temp_dir().join(format!("procraft-sai-blend-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugins = crate::Plugins::with_store(dir.to_string_lossy().into_owned());
+        assert_eq!(plugins.install(packed.to_vec()), None);
+        let id = plugins.plugins().into_iter().find(|p| p.name == "SAI wet mix").unwrap().id;
+        assert!(plugins.set_on(id, true));
+        s.use_plugins(std::sync::Arc::clone(&plugins));
+        let set_bytes =
+            std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins/sai-wet-mix/brushes.brushset")).unwrap();
+        let read = crate::read_brushes(set_bytes, Some("sai.brushset".to_owned())).unwrap();
+        let set = s.add_brushes_read(read, 0).unwrap();
+        assert!(s.select_brush(set, 1), "Brush");
+        s.wait_for_look();
+
+        s.set_color(1.0, 0.0, 0.0);
+        s.set_brush_size(0.6);
+        let band: Vec<PenSample> =
+            (0..=60).map(|i| crate::tests::sample(40.0 + i as f32 * 5.0, 200.0, f64::from(i) * 8.0)).collect();
+        s.stroke_begin(PointerKind::Stylus, band[..1].to_vec());
+        for some in band[1..].chunks(8) {
+            s.stroke_add(some.to_vec());
+        }
+        s.stroke_end(vec![]);
+        s.set_color(0.0, 0.0, 1.0);
+        let draw = |s: &CanvasSession| {
+            let across: Vec<PenSample> = (0..=60)
+                .map(|i| {
+                    let mut smp = crate::tests::sample(50.0 + i as f32 * 5.0, 206.0, (i as f64) * 8.0);
+                    smp.pressure = if i % 4 == 0 { 0.3 } else if i % 4 == 2 { 1.0 } else { 0.6 };
+                    smp
+                })
+                .collect();
+            s.stroke_begin(PointerKind::Stylus, across[..1].to_vec());
+            for some in across[1..].chunks(8) {
+                s.stroke_add(some.to_vec());
+            }
+            s.stroke_end(vec![]);
+            let read = crate::tests::pixel(s, 200, 206);
+            s.undo();
+            read
+        };
+        let was = draw(&s);
+        eprintln!("blending 0.65: {was:?}");
+
+        // blending down to 5%, in the brush's data, as the studio would
+        {
+            let mut st = s.shared.lock();
+            let brush = st.brush_mut(crate::ToolKind::Paint).expect("the brush");
+            let engine = brush.engine.as_mut().expect("its engine");
+            let mut data = engine.data.to_vec();
+            let at = 7 + 5 * 4; // magic, a version byte, then twelve f32: blending is the sixth
+            data[at..at + 4].copy_from_slice(&0.35f32.to_le_bytes());
+            engine.data = data.into();
+        }
+        s.wait_for_look();
+        let now = draw(&s);
+        eprintln!("blending 0.35: {now:?}");
+        assert_ne!(was, now, "the blending in the data changes the stroke");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The dilution changed in the brush's data reaches the stroke, at its two ends (a probe for
+    /// the dilution row not reaching it).
+    #[test]
+    fn sai_data_dilution_change_reaches_the_stroke() {
+        use crate::{PenSample, PointerKind};
+        let Some(s) = crate::tests::session(400, 400) else { return };
+        let packed = crate::bundled::BUNDLED.iter().find(|(n, _)| *n == "sai-wet-mix").unwrap().1;
+        let dir = std::env::temp_dir().join(format!("procraft-sai-dil-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugins = crate::Plugins::with_store(dir.to_string_lossy().into_owned());
+        assert_eq!(plugins.install(packed.to_vec()), None);
+        let id = plugins.plugins().into_iter().find(|p| p.name == "SAI wet mix").unwrap().id;
+        assert!(plugins.set_on(id, true));
+        s.use_plugins(std::sync::Arc::clone(&plugins));
+        let set_bytes =
+            std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins/sai-wet-mix/brushes.brushset")).unwrap();
+        let read = crate::read_brushes(set_bytes, Some("sai.brushset".to_owned())).unwrap();
+        let set = s.add_brushes_read(read, 0).unwrap();
+        assert!(s.select_brush(set, 1), "Brush");
+        s.wait_for_look();
+        s.set_color(0.0, 0.0, 1.0);
+        s.set_brush_size(0.6);
+        let draw = |s: &CanvasSession| {
+            let mut smp = crate::tests::sample(250.0, 320.0, 0.0);
+            smp.pressure = 0.3;
+            s.stroke_begin(PointerKind::Stylus, vec![smp]);
+            s.stroke_end(vec![]);
+            let read = crate::tests::pixel(s, 250, 320);
+            s.undo();
+            read
+        };
+        let at = 7 + 6 * 4; // magic, a version byte, then twelve f32: dilution is the seventh
+        let was = {
+            let mut st = s.shared.lock();
+            let brush = st.brush_mut(crate::ToolKind::Paint).expect("the brush");
+            let engine = brush.engine.as_mut().expect("its engine");
+            let mut data = engine.data.to_vec();
+            data[at..at + 4].copy_from_slice(&0.05f32.to_le_bytes());
+            engine.data = data.into();
+            drop(st);
+            s.wait_for_look();
+            draw(&s)
+        };
+        eprintln!("dilution 0.05: {was:?}");
+        let now = {
+            let mut st = s.shared.lock();
+            let brush = st.brush_mut(crate::ToolKind::Paint).expect("the brush");
+            let engine = brush.engine.as_mut().expect("its engine");
+            let mut data = engine.data.to_vec();
+            data[at..at + 4].copy_from_slice(&0.95f32.to_le_bytes());
+            engine.data = data.into();
+            drop(st);
+            s.wait_for_look();
+            draw(&s)
+        };
+        eprintln!("dilution 0.95: {now:?}");
+        assert_ne!(was, now, "the dilution in the data changes the stroke");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The build's cap changed in a pen's data (one that doesn't drag) reaches its stroke: the
+    /// stroke capped at the dab's ink lays lighter where it builds than one dab over the last.
+    #[test]
+    fn sai_capped_change_reaches_a_stroke() {
+        use crate::{PenSample, PointerKind};
+        let Some(s) = crate::tests::session(400, 400) else { return };
+        let packed = crate::bundled::BUNDLED.iter().find(|(n, _)| *n == "sai-wet-mix").unwrap().1;
+        let dir = std::env::temp_dir().join(format!("procraft-sai-capped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugins = crate::Plugins::with_store(dir.to_string_lossy().into_owned());
+        assert_eq!(plugins.install(packed.to_vec()), None);
+        let id = plugins.plugins().into_iter().find(|p| p.name == "SAI wet mix").unwrap().id;
+        assert!(plugins.set_on(id, true));
+        s.use_plugins(std::sync::Arc::clone(&plugins));
+        let set_bytes =
+            std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins/sai-wet-mix/brushes.brushset")).unwrap();
+        let read = crate::read_brushes(set_bytes, Some("sai.brushset".to_owned())).unwrap();
+        let set = s.add_brushes_read(read, 0).unwrap();
+        assert!(s.select_brush(set, 0), "Pen");
+        s.wait_for_look();
+        s.set_color(0.0, 0.0, 1.0);
+        s.set_brush_size(0.6);
+        let draw = |s: &CanvasSession| {
+            let path: Vec<PenSample> = (0..=30)
+                .map(|i| {
+                    let mut smp = crate::tests::sample(60.0 + i as f32 * 6.0, 80.0, (i as f64) * 8.0);
+                    smp.pressure = 0.7;
+                    smp
+                })
+                .collect();
+            s.stroke_begin(PointerKind::Stylus, path[..1].to_vec());
+            for some in path[1..].chunks(8) {
+                s.stroke_add(some.to_vec());
+            }
+            s.stroke_end(vec![]);
+            let read = crate::tests::pixel(s, 180, 80);
+            s.undo();
+            read
+        };
+        // the pen's data: capped is the byte five past the twelve f32s
+        let capped = |s: &CanvasSession, on: bool| {
+            let mut st = s.shared.lock();
+            let brush = st.brush_mut(crate::ToolKind::Paint).expect("the brush");
+            let engine = brush.engine.as_mut().expect("its engine");
+            let mut data = engine.data.to_vec();
+            data[59] = u8::from(on);
+            engine.data = data.into();
+            drop(st);
+            s.wait_for_look();
+            draw(s)
+        };
+        let over = capped(&s, false);
+        eprintln!("each dab over the last: {over:?}");
+        let ink = capped(&s, true);
+        eprintln!("capped at the dab's ink: {ink:?}");
+        assert_ne!(over, ink, "the build's cap changes a pen's stroke");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every row of the SAI wet mix studio changes the stroke it names: each slider, switch and
+    /// choice is touched and the stroke drawn before and after compared. (The diagnostic that the
+    /// brush follows its settings, which the tablet asked for.)
+    #[test]
+    fn every_sai_studio_option_changes_the_stroke() {
+        use crate::{PenSample, PointerKind};
+        let Some(s) = crate::tests::session(400, 400) else { return };
+        let packed = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "sai-wet-mix").unwrap().1;
+        let dir = std::env::temp_dir().join(format!("procraft-sai-options-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugins = crate::Plugins::with_store(dir.to_string_lossy().into_owned());
+        assert_eq!(plugins.install(packed.to_vec()), None);
+        let id = plugins.plugins().into_iter().find(|p| p.name == "SAI wet mix").unwrap().id;
+        assert!(plugins.set_on(id, true));
+        s.use_plugins(std::sync::Arc::clone(&plugins));
+
+        let set_bytes =
+            std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins/sai-wet-mix/brushes.brushset")).unwrap();
+        let read = crate::read_brushes(set_bytes, Some("sai.brushset".to_owned())).unwrap();
+        let set = s.add_brushes_read(read, 0).unwrap();
+        assert!(s.select_brush(set, 1), "Brush");
+        s.wait_for_look();
+
+        // the stroke the settings draw: a swipe with the finger, over paint to cross the wet
+        s.set_color(1.0, 0.0, 0.0);
+        s.set_brush_size(0.6);
+        let band: Vec<PenSample> =
+            (0..=60).map(|i| crate::tests::sample(40.0 + i as f32 * 5.0, 200.0, f64::from(i) * 8.0)).collect();
+        s.stroke_begin(PointerKind::Stylus, band[..1].to_vec());
+        for some in band[1..].chunks(8) {
+            s.stroke_add(some.to_vec());
+        }
+        s.stroke_end(vec![]);
+        s.set_color(0.0, 0.0, 1.0);
+        // what a stroke lays, as several pixels read: the middle and both edges, and over the band
+        // it crosses, so a setting that only shapes the edge or only the mix is seen all the same.
+        // The pressure swings as a hand's does, so the settings that follow it show too.
+        let path = |x0: f32, y: f32, n: usize| -> Vec<PenSample> {
+            (0..=n)
+                .map(|i| {
+                    let mut smp = crate::tests::sample(x0 + i as f32 * 4.0, y, (i as f64) * 8.0);
+                    smp.pressure = if i % 4 == 0 { 0.3 } else if i % 4 == 2 { 1.0 } else { 0.6 };
+                    smp
+                })
+                .collect()
+        };
+        let lay = |s: &CanvasSession, path: &[PenSample]| {
+            s.stroke_begin(PointerKind::Stylus, path[..1].to_vec());
+            for some in path[1..].chunks(8) {
+                s.stroke_add(some.to_vec());
+            }
+            s.stroke_end(vec![]);
+        };
+        let draw = |s: &CanvasSession| {
+            // a red dot, then a blue one over it: the dot's ink is where the density, the
+            // dilution and the stroke's build show (a lone dab is never washed out by the
+            // overlap), and the blue over the red's fresh paint is where the wet between
+            // strokes shows
+            s.set_color(1.0, 0.0, 0.0);
+            let dot = path(250.0, 320.0, 0);
+            for _ in 0..3 {
+                lay(s, &dot);
+            }
+            s.set_color(0.0, 0.0, 1.0);
+            lay(s, &dot);
+            // two strokes over the blank canvas, for the wet between strokes along a path
+            let one = path(50.0, 320.0, 24);
+            lay(s, &one);
+            lay(s, &one);
+            // one over the band, out past its end, where a dab's middle and its sides ask
+            // differently of what is under them
+            let over = path(50.0, 206.0, 75);
+            lay(s, &over);
+            let read: Vec<[u8; 4]> =
+                [(250, 320), (75, 320), (140, 320), (200, 206), (348, 206)]
+                    .into_iter()
+                    .map(|(x, y)| crate::tests::pixel(s, x, y))
+                    .collect();
+            for _ in 0..7 {
+                s.undo();
+            }
+            read
+        };
+        let was = draw(&s);
+
+        let studio = s.brush_studio_action().expect("its plugin's studio");
+        assert!(plugins.run_action(studio, Arc::clone(&s)));
+        let page = |plugins: &crate::Plugins, at: usize, which: f32| {
+            assert!(plugins.panel_touched(at as u32, which, Arc::clone(&s)), "the page turned");
+            plugins.panel().expect("the studio's panel")
+        };
+
+        let mut failures: Vec<String> = Vec::new();
+        let pages = ["Ink", "Wet", "Path"];
+        for page_at in 0..3 {
+            let panel = page(&plugins, 0, page_at as f32);
+            for (row_at, row) in panel.rows.iter().enumerate() {
+                let (label, kind) = match row {
+                    crate::PanelRow::Slider { label, value, .. } => (label.clone(), format!("slider {value}")),
+                    crate::PanelRow::Switch { label, on } => (label.clone(), format!("switch {on}")),
+                    crate::PanelRow::Choice { label, chosen, .. } => (label.clone(), format!("choice {chosen}")),
+                    _ => continue,
+                };
+                // the page turn and the reset change no stroke: skip them
+                if label == "Page" || label == "Back to the brush as it was" {
+                    continue;
+                }
+                // the build's cap is about paint building up past the dab's ink; a brush that
+                // drags lays at its deposit, never past the ink, so the cap has nothing to bite
+                // on (it bites on the set's pens, see sai_capped_change_reaches_a_stroke)
+                if label == "How the stroke builds" {
+                    continue;
+                }
+                // the touch: a slider to its other end, a switch flipped, a choice's other pick
+                let (value, back) = match row {
+                    crate::PanelRow::Slider { least, most, value, .. } => {
+                        (most - (value - least) + least, *value)
+                    }
+                    crate::PanelRow::Switch { on, .. } => (f32::from(!*on), f32::from(*on)),
+                    crate::PanelRow::Choice { chosen, options, .. } => {
+                        (((*chosen + 1) % options.len() as u32) as f32, *chosen as f32)
+                    }
+                    _ => continue,
+                };
+                let was = draw(&s);
+                if !plugins.panel_touched(row_at as u32, value, Arc::clone(&s)) {
+                    failures.push(format!("{page_at}/{label}: the touch refused"));
+                    continue;
+                }
+                // the look of the changed brush, made before the stroke is drawn
+                s.wait_for_look();
+                let now = draw(&s);
+                if now == was {
+                    let page_name = pages[page_at as usize];
+                    eprintln!("SAME {page_name}/{label}: was {was:?} now {now:?}");
+                    failures.push(format!("{page_name}/{label} ({kind}): the stroke is the same"));
+                }
+                // the setting back, so the next row reads at the brush as it was
+                let _ = plugins.panel_touched(row_at as u32, back, Arc::clone(&s));
+                s.wait_for_look();
+            }
+        }
+        for f in &failures {
+            eprintln!("FAILED ROW: {f}");
+        }
+        assert!(failures.is_empty(), "{} rows didn't change the stroke", failures.len());
+        let _ = was;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An airbrush's engine is handed the pen again while it holds still, and lays its dabs as
     /// An airbrush's engine is handed the pen again while it holds still, and lays its dabs as
     /// the time passes.
     #[test]

@@ -13,7 +13,7 @@
 //!   dab, each asking the colours under where it lands. See `motor.rs`.
 
 pub mod appdata;
-mod motor;
+pub mod motor;
 mod rec;
 mod studio;
 
@@ -36,6 +36,10 @@ struct State {
     studio: studio::Studio,
     /// The file the app hands over, by the control's place in the manifest.
     files: Vec<Vec<u8>>,
+    /// A tip picture picked and waiting for the brush it is to go into: applied when the studio
+    /// of a brush of the motor's opens (the brush data is only writable then, or while the brush
+    /// in use is one of the motor's).
+    pending_tip: Option<(u32, u32, Vec<u8>)>,
 }
 
 /// How many brushes it keeps read, and strokes open at once.
@@ -252,14 +256,14 @@ pub extern "C" fn procraft_brush_end(stroke: i32) -> i32 {
 /// The action: the SAI wet mix brush studio, on the brush the app hands over.
 #[unsafe(no_mangle)]
 pub extern "C" fn procraft_action(_index: i32) -> i32 {
-    with(|s| s.studio.open());
+    with(|s| s.studio.open(&mut s.pending_tip));
     0
 }
 
 /// A touch on the studio's panel.
 #[unsafe(no_mangle)]
 pub extern "C" fn procraft_panel_event(row: i32, value: f32) -> i32 {
-    with(|s| s.studio.touched(usize::try_from(row).unwrap_or(usize::MAX), value));
+    with(|s| s.studio.touched(usize::try_from(row).unwrap_or(usize::MAX), value, &mut s.pending_tip));
     0
 }
 
@@ -288,9 +292,10 @@ pub extern "C" fn procraft_file_buffer(index: i32, len: i32) -> i32 {
     })
 }
 
-/// The file of control `index`, `len` bytes (0: let go). A picture picked for the tip: decoded,
-/// its grey taken for the dab's tip, and written into the brush the studio is editing (or the
-/// brush in use, if this engine draws it).
+/// The file of control `index`, `len` bytes (0: let go). A picture picked for the tip: decoded
+/// and held for the brush the studio next edits (the brush's data is only writable while the
+/// studio is open or the brush in use is one of the motor's, and the session the writes go by is
+/// only set while those calls run).
 #[unsafe(no_mangle)]
 pub extern "C" fn procraft_file(index: i32, len: i32) -> i32 {
     with(|s| {
@@ -313,12 +318,7 @@ pub extern "C" fn procraft_file(index: i32, len: i32) -> i32 {
                 ((luma * paint + 127) / 255).min(255) as u8
             })
             .collect();
-        let tip = Some((width.min(2048), height.min(2048), grey));
-        let Some(mut data) = appdata::read_data() else { return 0 };
-        let Some(mut p) = Params::read(&data) else { return 0 };
-        p.tip = tip;
-        data = p.write();
-        appdata::write_data(&data);
+        s.pending_tip = Some((width.min(2048), height.min(2048), grey));
         0
     })
 }

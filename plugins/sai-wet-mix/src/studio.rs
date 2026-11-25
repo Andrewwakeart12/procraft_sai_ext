@@ -105,9 +105,26 @@ fn per(v: f32) -> f32 {
     v * 100.0
 }
 
+/// A tip picture waiting goes into the brush the studio edits: its data read, the tip set, and
+/// the data written back. None of it without a brush of the motor's to edit.
+fn apply_tip(pending: &mut Option<(u32, u32, Vec<u8>)>) {
+    let Some((width, height, grey)) = pending.take() else { return };
+    let Some(data) = read_data() else {
+        *pending = Some((width, height, grey));
+        return;
+    };
+    let Some(mut p) = Params::read(&data) else {
+        *pending = Some((width, height, grey));
+        return;
+    };
+    p.tip = Some((width, height, grey));
+    write_data(&p.write());
+}
+
 impl Studio {
     /// The studio opens, on the brush the app hands over.
-    pub fn open(&mut self) {
+    pub fn open(&mut self, pending: &mut Option<(u32, u32, Vec<u8>)>) {
+        apply_tip(pending);
         let Some(data) = read_data() else {
             self.brush = None;
             self.show_text("Pick a brush that the SAI wet mix engine draws, then open its studio.");
@@ -273,7 +290,10 @@ impl Studio {
     }
 
     /// A touch on a row of the panel.
-    pub fn touched(&mut self, row: usize, value: f32) {
+    pub fn touched(&mut self, row: usize, value: f32, pending: &mut Option<(u32, u32, Vec<u8>)>) {
+        // a tip picture waiting goes into the brush being edited, whose data is writable while
+        // the studio is open
+        apply_tip(pending);
         let Some(does) = self.rows.get(row).cloned() else { return };
         match does {
             Does::Page => self.page = (value.max(0.0) as usize).min(2),

@@ -42,7 +42,12 @@ pub fn write_data(data: &[u8]) -> bool {
 }
 
 /// A PNG decoded, as RGBA (the app's utility, many times faster than this module's own code
-/// would run in it).
+/// would run in it). Off the app's code there is no decoder: none, and so no tip read there.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn decode_image(_: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    None
+}
+
 #[cfg(target_arch = "wasm32")]
 pub fn decode_image(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let size = unsafe { app::decode_image(bytes.as_ptr() as i32, bytes.len() as i32) } as u64;

@@ -33,7 +33,10 @@ pub struct Curve {
 }
 
 impl Curve {
-    pub const IDENTITY: Curve = Curve { points: Vec::new() };
+    /// A curve that stands at one: the setting does not follow the pressure at all.
+    pub fn flat() -> Curve {
+        Curve { points: vec![(0.0, 1.0), (1.0, 1.0)] }
+    }
 
     /// A curve that leans backwards: full at a light pen, falling to `end` at a heavy one (a wet
     /// brush's dilution does this: a light touch washes, a heavy one lays).
@@ -178,7 +181,7 @@ impl Default for Params {
             taps: 1,
             capped: false,
             tip: None,
-            curves: [Curve::backwards(0.0), Curve::backwards(0.0), Curve::IDENTITY],
+            curves: [Curve::backwards(0.0), Curve::backwards(0.0), Curve::flat()],
         }
     }
 }
@@ -232,7 +235,7 @@ impl Params {
             _ => (next_byte() != 0, next_byte().clamp(1, 3), next_byte() != 0),
         };
         let curves = match version {
-            1 => [Curve::backwards(0.0), Curve::backwards(0.0), Curve::IDENTITY],
+            1 => [Curve::backwards(0.0), Curve::backwards(0.0), Curve::flat()],
             _ => [Curve::read(&mut tail), Curve::read(&mut tail), Curve::read(&mut tail)],
         };
         let tip = if version < 4 {
@@ -668,10 +671,10 @@ impl Dab {
 /// Where a stroke starts, the colours of its layer under it, as the app hands them: a square's
 /// left and top (canvas pixels), its side and its pixels (RGBA8, straight).
 pub struct Under {
-    x0: i32,
-    y0: i32,
-    side: u32,
-    pixels: Vec<u8>,
+    pub x0: i32,
+    pub y0: i32,
+    pub side: u32,
+    pub pixels: Vec<u8>,
 }
 
 impl Under {
@@ -810,17 +813,20 @@ impl Stroke {
         stroke.mask_mean = mask_mean_of(stroke.p.hardness);
         stroke.last_holding = stroke.p.persistence;
         // the first dab's pickup: what the canvas holds under where the stroke starts, weighed as
-        // the studio page weighs what lies under a dab's footprint
+        // the studio page weighs what lies under a dab's footprint. The paint of the strokes
+        // before mixes in whole while it is still wet (the brush says it stays wet between
+        // strokes); dried, only a little of it does.
         if let (false, true) = (stroke.p.eraser, stroke.p.blending > 0.001)
             && let Some(under) = under
         {
+            let wet = if stroke.p.keep_wet { 1.0 } else { 0.35 };
             let radius = (stroke.diameter * 0.5).min(under.side as f32 * 0.5 - 2.0).max(0.5);
             let (cx, cy) = (under.x0 as f32 + under.side as f32 * 0.5, under.y0 as f32 + under.side as f32 * 0.5);
             if let Some((alpha, colour)) = sample_under(&under, cx, cy, radius, stroke.p.hardness) {
                 stroke.canvas_alpha = alpha;
                 stroke.canvas_seen = true;
                 stroke.brush = if alpha > 0.0001 {
-                    mix_saturated(fg, colour.map(srgb_to_linear), stroke.p.blending * alpha)
+                    mix_saturated(fg, colour.map(srgb_to_linear), stroke.p.blending * alpha * wet)
                 } else {
                     fg
                 };
@@ -996,8 +1002,8 @@ impl Stroke {
             // over what is there, softened where the blur says. What it carries is the canvas as
             // the stroke found it, a little way back along the path — the paint the brush picked
             // up as it came — so what it drags travels with it and trails out of the paint it
-            // crossed, and what it lays mixes its own colour in by how much it drags.
-            dab.flow = 1.0;
+            // crossed, and what it lays mixes its own colour in by how much it drags. What it
+            // lays of it is still the deposit: the dilution waters even a dragging brush.
             let drag = p.drag * p.curves[0].eval(mix_p);
             dab.flags = OWN_COLOUR | MOVES_PAINT | PICKS_FROM | PICKS_BEFORE | LAID_OVER;
             let back = radius * (1.0 + p.drag);
