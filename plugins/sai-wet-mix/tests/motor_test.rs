@@ -24,12 +24,15 @@ fn initial_pickup_mixes_the_canvas() {
     assert!(s.brush[0] < 0.001 && s.brush[2] > 0.999, "blue on blue is blue: {:?}", s.brush);
     // a dab asks what lies under it, and the red it finds is told back: the reservoir moves to
     // purple
-    s.add(&[[100.0, 100.0, 1.0, 0.0, 0.0, 0.0, 0.0]]);
-    let asks = s.out.iter().filter(|d| d.flags & TELLS_UNDER != 0).count();
-    assert!(asks > 0, "it asks");
-    s.told(&vec![[1.0, 0.0, 0.0, 1.0]; asks]);
+    // a few dabs over the red, each told what it found: the reading eases, the brush follows
+    for step in 0..6 {
+        s.add(&[[100.0 + step as f32 * 3.0, 100.0, 1.0, 0.0, 0.0, 0.0, step as f32 * 8.0]]);
+        let asks = s.out.iter().filter(|d| d.flags & TELLS_UNDER != 0).count();
+        assert!(asks > 0, "it asks");
+        s.told(&vec![[1.0, 0.0, 0.0, 1.0]; asks]);
+    }
     println!("after red: {:?}", s.brush);
-    assert!(s.brush[0] > 0.04, "red picked up, one dab at the pace the persistence allows: {:?}", s.brush);
+    assert!(s.brush[0] > 0.1, "red picked up over a few dabs: {:?}", s.brush);
     assert!(s.brush[2] > 0.2, "blue kept: {:?}", s.brush);
 }
 

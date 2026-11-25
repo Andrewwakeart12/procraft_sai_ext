@@ -641,9 +641,6 @@ impl Under {
 struct Asking {
     taps: u8,
     told: Vec<[f32; 4]>,
-    /// The dab's colour (sRGB, straight) and how much of what lies under where it asked is its
-    /// stroke's own paint, its colour as laid.
-    laid: ([f32; 3], f32),
     /// How the dab's pressure bent its blending and its persistence.
     bend: f32,
     hold: f32,
@@ -686,9 +683,11 @@ pub struct Stroke {
     /// the ink do.
     mix_pressure: f32,
     mix_pressure2: f32,
-    /// How much of what lies under the stroke's dabs is its own paint, where they laid: its
-    /// colour built there, dab over dab.
-    pigment: f32,
+    /// What the canvas under the stroke reads, on the mean of the last few dabs: its colour
+    /// (linear light) and how much paint is there. The reading eases, so neither the mixing nor
+    /// the deposit swings dab to dab.
+    reading: [f32; 3],
+    reading_alpha: f32,
     /// Where the stroke last laid a dab, for the taps that ask its two sides.
     last_dab: [f32; 2],
     /// How much of a disc the dab's tip covers on the mean, by the weighing the app reads with:
@@ -751,7 +750,8 @@ impl Stroke {
             mix_pressure: 1.0,
             mix_pressure2: 1.0,
             last_dab: [0.0; 2],
-            pigment: 0.0,
+            reading: [0.0; 3],
+            reading_alpha: 0.0,
             mask_mean: 0.85,
             last_holding: 0.72,
             asking: Vec::new(),
@@ -983,18 +983,7 @@ impl Stroke {
         // edge carries the gradient it finds
         if bending > 0.001 {
             let taps = if p.taps >= 3 { 3 } else { 1 };
-            // how much of what lies where it asked is its own paint: what its own colour has
-            // built there, this dab's share of what it lays over what the dabs before it left
-            let share = if dragging { dab.paint_share } else { 1.0 };
-            let laid_own = if dragging { share } else { deposit.clamp(0.0, 1.0) };
-            self.pigment = 1.0 - (1.0 - self.pigment) * (1.0 - laid_own);
-            self.asking.push(Asking {
-                taps: taps as u8,
-                told: Vec::new(),
-                laid: (mix, self.pigment),
-                bend: bending,
-                hold: holding,
-            });
+            self.asking.push(Asking { taps: taps as u8, told: Vec::new(), bend: bending, hold: holding });
             self.out.push(Dab { x, y, diameter: radius * 2.0, flags: TELLS_UNDER, kind: 0, ..Dab::default() });
             if taps == 3 {
                 let (dx, dy) = match self.points.len() {
@@ -1039,36 +1028,23 @@ impl Stroke {
             if (asking.told.len() as u8) < asking.taps {
                 continue;
             }
-            let Asking { taps: _, told: taps, laid, bend, hold } = self.asking.remove(0);
-            // what the dab's stroke laid, as far as its tip's grey reaches across the disc it asks
-            // about (the disc's own weighing finds the tip's mean, a little under whole)
-            let (own_colour, pigment) = laid;
-            let a_own = (self.mask_mean * pigment).clamp(0.0, 0.985);
+            let Asking { taps: _, told: taps, bend, hold } = self.asking.remove(0);
             // the dab's whole reading: its taps to a mean, the colour by how much paint each
-            // found, each tap its canvas with the dab's own paint taken back out
+            // found. What is read is the canvas as the stroke has laid it, this dab's paint
+            // included, and the brush takes that as it comes — a wet brush passing over its own
+            // work picks it up too, and none of it is to swing the mix dab to dab: the reading
+            // eases towards what the canvas holds at half a dab's pace
             let (mut weight, mut alpha_weight, mut colour) = (0.0_f64, 0.0_f64, [0.0_f64; 3]);
             for (i, t) in taps.iter().enumerate() {
                 let tap_weight = if i == 0 { 1.0 } else { 0.5 };
-                let a = t[3].clamp(0.0, 1.0);
-                // the canvas before the dab laid over it: what is told less what the dab laid,
-                // for what is laid was its colour at its alpha over that
-                let (rgb, a) = if a_own > 0.0005 {
-                    let unmix = |read: f32, own: f32| ((read - own * a_own) / (1.0 - a_own)).clamp(0.0, 1.0);
-                    (
-                        [unmix(t[0], own_colour[0]), unmix(t[1], own_colour[1]), unmix(t[2], own_colour[2])],
-                        ((a - a_own) / (1.0 - a_own)).clamp(0.0, 1.0),
-                    )
-                } else {
-                    ([t[0], t[1], t[2]], a)
-                };
-                let a = f64::from(a);
+                let a = f64::from(t[3].clamp(0.0, 1.0));
                 weight += tap_weight;
                 alpha_weight += tap_weight * a;
                 if a > 0.0001 {
                     let lin = [
-                        srgb_to_linear(rgb[0] / a as f32),
-                        srgb_to_linear(rgb[1] / a as f32),
-                        srgb_to_linear(rgb[2] / a as f32),
+                        srgb_to_linear(t[0] / a as f32),
+                        srgb_to_linear(t[1] / a as f32),
+                        srgb_to_linear(t[2] / a as f32),
                     ];
                     for (s, v) in colour.iter_mut().zip(lin) {
                         *s += tap_weight * a * f64::from(v);
@@ -1076,21 +1052,23 @@ impl Stroke {
                 }
             }
             let alpha = if weight > 0.0 { (alpha_weight / weight) as f32 } else { 0.0 };
+            self.reading_alpha += (alpha - self.reading_alpha) * 0.5;
+            if alpha_weight > 0.0001 {
+                let canvas: [f32; 3] = colour.map(|c| (c / alpha_weight) as f32);
+                for (r, c) in self.reading.iter_mut().zip(canvas) {
+                    *r += (c - *r) * 0.5;
+                }
+            }
             // over blank canvas, blending and persistence do nothing: the brush keeps its load,
             // laying it as the dilution lets it, for as long as the stroke goes
-            if alpha > 0.0001 {
-                let canvas: [f32; 3] = if alpha_weight > 0.0001 {
-                    colour.map(|c| (c / alpha_weight) as f32)
-                } else {
-                    fg
-                };
+            if self.reading_alpha > 0.0001 {
                 // what the canvas and the foreground colour make together, as the blending says,
                 // mixed in OKLab
-                let target = mix_oklab(fg, canvas, (bend * alpha).clamp(0.0, 1.0));
+                let target = mix_oklab(fg, self.reading, (bend * self.reading_alpha).clamp(0.0, 1.0));
                 // and the brush takes that on only as fast as its persistence lets it
                 self.brush = mix_oklab(self.brush, target, (1.0 - hold).clamp(0.0, 1.0));
             }
-            self.canvas_alpha = alpha;
+            self.canvas_alpha = self.reading_alpha;
             self.canvas_seen = true;
         }
     }
