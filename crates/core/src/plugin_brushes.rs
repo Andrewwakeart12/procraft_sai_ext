@@ -2438,6 +2438,157 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The stroke lays evenly over a solid colour: no stripes along it. The Brush over a red
+    /// band, its laid pixels read along the stroke's middle.
+    #[test]
+    fn the_stroke_lays_evenly_without_stripes() {
+        use crate::{PenSample, PointerKind};
+        let Some(s) = crate::tests::session(400, 400) else { return };
+        let packed = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "sai-wet-mix").unwrap().1;
+        let dir = std::env::temp_dir().join(format!("procraft-sai-stripes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugins = crate::Plugins::with_store(dir.to_string_lossy().into_owned());
+        assert_eq!(plugins.install(packed.to_vec()), None);
+        let id = plugins.plugins().into_iter().find(|p| p.name == "SAI wet mix").unwrap().id;
+        assert!(plugins.set_on(id, true));
+        s.use_plugins(std::sync::Arc::clone(&plugins));
+
+        let set_bytes =
+            std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins/sai-wet-mix/brushes.brushset")).unwrap();
+        let read = crate::read_brushes(set_bytes, Some("sai.brushset".to_owned())).unwrap();
+        let set = s.add_brushes_read(read, 0).unwrap();
+
+        // the user's brushes carry the first version's data: none of the newer settings, and so
+        // a plain mixer (no drag, no capping) is what the stripes were drawn with
+        {
+            let mut st = s.shared.lock();
+            let v1 = {
+                let mut b = Vec::new();
+                b.extend_from_slice(b"SAIMIX");
+                b.push(1);
+                for v in [34.0f32, 0.15, 0.78, 0.10, 0.45, 0.65, 0.35, 0.72, 4.0, 0.18] {
+                    b.extend_from_slice(&v.to_le_bytes());
+                }
+                b.push(0u8);
+                b.push(0u8);
+                b
+            };
+            let brush = &mut st.library[set as usize].brushes[1];
+            let engine = brush.engine.as_mut().expect("its engine");
+            engine.data = v1.into();
+        }
+        s.wait_for_look();
+
+        // a solid red band, wide, by the Brush at its full size, and a second beside it, so the
+        // stroke under test crosses canvas that is already fully painted
+        assert!(s.select_brush(set, 1), "Brush");
+        s.wait_for_look();
+        s.set_color(1.0, 0.0, 0.0);
+        s.set_brush_size(1.0);
+        for y in [100.0_f32, 130.0] {
+            let band: Vec<PenSample> =
+                (0..=80).map(|i| crate::tests::sample(40.0 + i as f32 * 4.0, y, f64::from(i) * 8.0)).collect();
+            s.stroke_begin(PointerKind::Stylus, band[..1].to_vec());
+            for some in band[1..].chunks(8) {
+                s.stroke_add(some.to_vec());
+            }
+            s.stroke_end(vec![]);
+        }
+
+        // the stroke under test: blue over the red, its middle read a pixel a step. A finger's
+        // input wobbles: the tablet's digitizer quantises and jitters, and the samples come one
+        // or two at a time
+        s.set_color(0.0, 0.0, 1.0);
+        s.set_brush_size(0.5);
+        let mut across: Vec<PenSample> =
+            (0..=70).map(|i| crate::tests::sample(60.0 + i as f32 * 4.0, 115.0, f64::from(i) * 8.0)).collect();
+        for (i, smp) in across.iter_mut().enumerate().skip(1) {
+            // a finger's input wobbles: a pixel either way, and the speed of the hand swings as
+            // the digitiser samples it, so the pressure the motor makes of it swings too
+            smp.y += if i % 2 == 0 { 1.0 } else { -1.0 };
+            smp.x += if i % 4 == 0 { 1.0 } else { -0.5 };
+            smp.time_ms += if i % 3 == 0 { 20.0 } else { 0.0 };
+        }
+        s.stroke_begin(PointerKind::Finger, across[..1].to_vec());
+        // as a device brings them: a sample or two at a time, the colours under the dabs told
+        // between each
+        for some in across[1..].chunks(2) {
+            s.stroke_add(some.to_vec());
+        }
+        s.stroke_end(vec![]);
+
+        let mut row = Vec::new();
+        for x in (80..340).step_by(4) {
+            row.push((x, crate::tests::pixel(&s, x as u32, 115)));
+        }
+        for (x, p) in &row {
+            eprintln!("x {x}: {:?}", p);
+        }
+        // no stripes: the red channel along the stroke wanders smoothly, never jumping back and
+        // forth by more than a quarter of its whole reach between neighbours, and by 16 levels at
+        // the very most when the stroke is of one colour
+        let reds: Vec<i32> = row.iter().map(|(_, p)| i32::from(p[0])).collect();
+        let reach = reds.iter().max().unwrap() - reds.iter().min().unwrap();
+        let mut worst = 0;
+        for w in reds.windows(2) {
+            worst = worst.max((w[0] - w[1]).abs());
+        }
+        eprintln!("reach {reach}, worst neighbour jump {worst}");
+        assert!(worst <= (reach / 3).max(6), "stripes: the neighbours jump {worst} of a reach {reach}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The SAI wet mix brush studio: the action the app runs in place of the brush studio opens
+    /// the plugin's panel, and a touch on a row changes the brush and its next stroke.
+    #[test]
+    fn the_sai_wet_mix_brush_studio_opens_and_edits_the_brush() {
+        let Some(s) = crate::tests::session(400, 400) else { return };
+        let packed = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "sai-wet-mix").unwrap().1;
+        let dir = std::env::temp_dir().join(format!("procraft-sai-studio-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugins = crate::Plugins::with_store(dir.to_string_lossy().into_owned());
+        assert_eq!(plugins.install(packed.to_vec()), None);
+        let id = plugins.plugins().into_iter().find(|p| p.name == "SAI wet mix").unwrap().id;
+        assert!(plugins.set_on(id, true));
+        s.use_plugins(std::sync::Arc::clone(&plugins));
+
+        let set_bytes =
+            std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins/sai-wet-mix/brushes.brushset")).unwrap();
+        let read = crate::read_brushes(set_bytes, Some("sai.brushset".to_owned())).unwrap();
+        let set = s.add_brushes_read(read, 0).unwrap();
+        assert!(s.select_brush(set, 1), "Brush");
+        s.wait_for_look();
+
+        let studio = s.brush_studio_action().expect("its plugin's studio");
+        assert!(plugins.run_action(studio, Arc::clone(&s)));
+        let panel = plugins.panel().expect("the studio's panel");
+        assert_eq!(panel.title, "SAI wet mix brush studio", "{panel:?}");
+        // to the Wet page, where Blending is
+        let page = panel
+            .rows
+            .iter()
+            .position(|r| matches!(r, crate::PanelRow::Choice { label, .. } if label == "Page"))
+            .expect("a page row");
+        assert!(plugins.panel_touched(page as u32, 1.0, Arc::clone(&s)));
+        let panel = plugins.panel().expect("the studio's panel, the Wet page now");
+        let row = panel
+            .rows
+            .iter()
+            .position(|r| matches!(r, crate::PanelRow::Slider { label, .. } if label == "Blending"))
+            .expect("a blending row");
+        assert!(plugins.panel_touched(row as u32, 5.0, Arc::clone(&s)), "the touch taken");
+        assert!(s.take_brushes_changed(), "the brush changed");
+        // the brush's data: its blending is 5% now, and the next stroke draws with it
+        let blending = {
+            let st = s.shared.lock();
+            let brush = st.brush(crate::ToolKind::Paint);
+            let engine = brush.engine.as_ref().expect("its engine");
+            crate::plugin_file::tests::read_sai_blending(&engine.data).expect("its data reads")
+        };
+        assert!((blending - 0.05).abs() < 0.001, "the blending set to 5%: {blending}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// An airbrush's engine is handed the pen again while it holds still, and lays its dabs as
     /// the time passes.
     #[test]

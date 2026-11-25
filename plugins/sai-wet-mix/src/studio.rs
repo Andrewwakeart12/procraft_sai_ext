@@ -69,6 +69,8 @@ fn close() {
 enum Does {
     /// The row shows and changes nothing.
     Nothing,
+    /// The page the panel shows.
+    Page,
     /// One of the brush's settings, by its place in the studio's list.
     Set(Field),
     /// The brush as it was when the studio opened.
@@ -102,6 +104,7 @@ pub struct Studio {
     brush: Option<Params>,
     original: Option<Vec<u8>>,
     rows: Vec<Does>,
+    page: usize,
 }
 
 fn quoted(text: &str) -> String {
@@ -146,7 +149,7 @@ impl Studio {
         self.show();
     }
 
-    /// The studio's panel, as the brush now is.
+    /// The studio's panel, as the brush now is: a page at a time, the pages its settings make.
     fn show(&mut self) {
         let Some(p) = self.brush.clone() else { return };
         let mut rows = Vec::new();
@@ -161,27 +164,15 @@ impl Studio {
             rows.push(row);
         };
 
-        text(&mut rows, &mut self.rows, "A wet mixer, as the studio page draws one. The size and opacity sliders stay the app's own.");
+        // the pages, a choice a row: what each shows is kept under 16 rows
         push(
             &mut rows,
             &mut self.rows,
             format!(
-                r#"{{ "type": "choice", "label": "Paint mode", "options": ["Normal", "Vivid", "Multiply"], "chosen": {} }}"#,
-                p.paint_mode.min(2)
+                r#"{{ "type": "choice", "label": "Page", "options": ["Ink", "Wet", "Path"], "chosen": {} }}"#,
+                self.page.min(2)
             ),
-            Does::Set(Field::PaintMode),
-        );
-        push(
-            &mut rows,
-            &mut self.rows,
-            format!(r#"{{ "type": "switch", "label": "Eraser", "on": {} }}"#, p.eraser),
-            Does::Set(Field::Eraser),
-        );
-        push(
-            &mut rows,
-            &mut self.rows,
-            format!(r#"{{ "type": "switch", "label": "Keep the paint wet between strokes", "on": {} }}"#, p.keep_wet),
-            Does::Set(Field::KeepWet),
+            Does::Page,
         );
 
         let percent = |rows: &mut Vec<String>, self_rows: &mut Vec<Does>, field: Field, label: &str, value: f32| {
@@ -196,54 +187,99 @@ impl Studio {
                 Does::Set(field),
             );
         };
-        percent(&mut rows, &mut self.rows, Field::MinSize, "Min size", p.min_size);
-        percent(&mut rows, &mut self.rows, Field::Density, "Density", p.density);
-        percent(&mut rows, &mut self.rows, Field::MinDensity, "Min density", p.min_density);
-        percent(&mut rows, &mut self.rows, Field::Hardness, "Hardness", p.hardness);
-        percent(&mut rows, &mut self.rows, Field::Blending, "Blending", p.blending);
-        percent(&mut rows, &mut self.rows, Field::Dilution, "Dilution", p.dilution);
-        percent(&mut rows, &mut self.rows, Field::Persistence, "Persistence", p.persistence);
-        percent(&mut rows, &mut self.rows, Field::Grain, "Grain", p.grain);
-        percent(&mut rows, &mut self.rows, Field::Drag, "Drag", p.drag);
-        percent(&mut rows, &mut self.rows, Field::Blur, "Blur", p.blur);
-        push(
-            &mut rows,
-            &mut self.rows,
-            format!(
-                r#"{{ "type": "slider", "label": "Stabiliser", "least": 0, "most": 10, "step": 1, "value": {}, "unit": "" }}"#,
-                number(p.stabilizer)
-            ),
-            Does::Set(Field::Stabilizer),
-        );
-        push(
-            &mut rows,
-            &mut self.rows,
-            format!(
-                r#"{{ "type": "choice", "label": "What a dab asks under it", "options": ["Its middle", "Its middle and its two sides"], "chosen": {} }}"#,
-                usize::from(p.taps >= 3)
-            ),
-            Does::Set(Field::Taps),
-        );
-        push(
-            &mut rows,
-            &mut self.rows,
-            format!(
-                r#"{{ "type": "choice", "label": "How the stroke builds", "options": ["Each dab over the last", "Capped at the dab's ink (SAI)"], "chosen": {} }}"#,
-                usize::from(p.capped)
-            ),
-            Does::Set(Field::Capped),
-        );
-        push(
-            &mut rows,
-            &mut self.rows,
-            r#"{{ "type": "button", "label": "Back to the brush as it was" }}"#.to_owned(),
-            Does::Reset,
-        );
-        text(
-            &mut rows,
-            &mut self.rows,
-            "Blending picks the canvas up into the brush, persistence holds it there, dilution waters what it lays, and drag smears the paint under the stroke, as real paint does.",
-        );
+        let choice = |rows: &mut Vec<String>, self_rows: &mut Vec<Does>, field: Field, label: &str, options: [&str; 2], chosen: usize| {
+            push(
+                rows,
+                self_rows,
+                format!(
+                    r#"{{ "type": "choice", "label": {}, "options": [{}, {}], "chosen": {} }}"#,
+                    quoted(label),
+                    quoted(options[0]),
+                    quoted(options[1]),
+                    chosen.min(1)
+                ),
+                Does::Set(field),
+            );
+        };
+        let reset = |rows: &mut Vec<String>, self_rows: &mut Vec<Does>| {
+            push(
+                rows,
+                self_rows,
+                r#"{ "type": "button", "label": "Back to the brush as it was" }"#.to_owned(),
+                Does::Reset,
+            );
+        };
+
+        match self.page.min(2) {
+            // the ink: what a dab lays and how its edge stands
+            0 => {
+                text(&mut rows, &mut self.rows, "What a dab lays, and its edge.");
+                percent(&mut rows, &mut self.rows, Field::MinSize, "Min size", p.min_size);
+                percent(&mut rows, &mut self.rows, Field::Density, "Density", p.density);
+                percent(&mut rows, &mut self.rows, Field::MinDensity, "Min density", p.min_density);
+                percent(&mut rows, &mut self.rows, Field::Hardness, "Hardness", p.hardness);
+                percent(&mut rows, &mut self.rows, Field::Grain, "Grain", p.grain);
+                push(
+                    &mut rows,
+                    &mut self.rows,
+                    format!(
+                        r#"{{ "type": "choice", "label": "Paint mode", "options": ["Normal", "Vivid", "Multiply"], "chosen": {} }}"#,
+                        p.paint_mode.min(2)
+                    ),
+                    Does::Set(Field::PaintMode),
+                );
+                choice(&mut rows, &mut self.rows, Field::Eraser, "Eraser", ["Paints", "Takes away"], usize::from(p.eraser));
+                reset(&mut rows, &mut self.rows);
+            }
+            // the wet: the mixing of the canvas and the drag
+            1 => {
+                text(&mut rows, &mut self.rows, "The wet: how the canvas mixes in, how long the brush holds it, how it drags.");
+                percent(&mut rows, &mut self.rows, Field::Blending, "Blending", p.blending);
+                percent(&mut rows, &mut self.rows, Field::Dilution, "Dilution", p.dilution);
+                percent(&mut rows, &mut self.rows, Field::Persistence, "Persistence", p.persistence);
+                percent(&mut rows, &mut self.rows, Field::Drag, "Drag", p.drag);
+                percent(&mut rows, &mut self.rows, Field::Blur, "Blur", p.blur);
+                choice(
+                    &mut rows,
+                    &mut self.rows,
+                    Field::KeepWet,
+                    "Wet between strokes",
+                    ["Dries", "Stays wet"],
+                    usize::from(p.keep_wet),
+                );
+                reset(&mut rows, &mut self.rows);
+            }
+            // the path and the dab's questions
+            _ => {
+                text(&mut rows, &mut self.rows, "The path, and what a dab asks of the canvas under it.");
+                push(
+                    &mut rows,
+                    &mut self.rows,
+                    format!(
+                        r#"{{ "type": "slider", "label": "Stabiliser", "least": 0, "most": 10, "step": 1, "value": {}, "unit": "" }}"#,
+                        number(p.stabilizer)
+                    ),
+                    Does::Set(Field::Stabilizer),
+                );
+                choice(
+                    &mut rows,
+                    &mut self.rows,
+                    Field::Taps,
+                    "A dab asks",
+                    ["Its middle", "Its middle and sides"],
+                    usize::from(p.taps >= 3),
+                );
+                choice(
+                    &mut rows,
+                    &mut self.rows,
+                    Field::Capped,
+                    "How the stroke builds",
+                    ["Each dab over the last", "Capped at the dab's ink"],
+                    usize::from(p.capped),
+                );
+                reset(&mut rows, &mut self.rows);
+            }
+        }
 
         self.show_rows(&rows);
     }
@@ -264,6 +300,7 @@ impl Studio {
     pub fn touched(&mut self, row: usize, value: f32) {
         let Some(does) = self.rows.get(row).cloned() else { return };
         match does {
+            Does::Page => self.page = (value.max(0.0) as usize).min(2),
             Does::Nothing => {}
             Does::Reset => {
                 if let Some(original) = self.original.clone() {

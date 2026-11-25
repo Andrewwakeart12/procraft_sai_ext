@@ -3162,6 +3162,19 @@ pub(crate) mod tests {
         Some(&[("0.0", "1.0"), ("1.0", "0.0")])
     }
 
+    /// The blending in a brush of the SAI wet mix motor's data (see
+    /// plugins/sai-wet-mix/src/motor.rs: the magic and version, then the reals, the sixth of
+    /// which is the blending), for the tests here to see what a studio touch wrote.
+    pub(crate) fn read_sai_blending(bytes: &[u8]) -> Option<f32> {
+        if !bytes.starts_with(b"SAIMIX\x03") {
+            return None;
+        }
+        let at = 6 + 1 + 5 * 4;
+        let word: [u8; 4] = bytes.get(at..at + 4)?.try_into().ok()?;
+        let v = f32::from_le_bytes(word);
+        v.is_finite().then_some(v)
+    }
+
     /// The SAI wet mix brushes, the set the plugin's `brushes.brushset` holds: the motor's
     /// presets (see the studio page's `BRUSH_PRESETS`, and the wet ones the motor drags with),
     /// each drawn by the plugin's engine, whose data its parameters are.

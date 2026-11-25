@@ -674,6 +674,18 @@ pub struct Stroke {
     last_raw: [f32; 3],
     distance_carry: f32,
     dab_count: u32,
+    /// How fast the hand has been going on the mean (canvas pixels a millisecond), over the last
+    /// few samples: the pressure a finger's stroke is made of, kept from swinging with the
+    /// digitiser's sampling.
+    vel_ema: f32,
+    vel_ema2: f32,
+    /// The last pressure a sample laid with, held so that the next can glide to it.
+    last_pressure: f32,
+    /// The pressure the mixing goes by, on the mean of the last few dabs, twice smoothed: the
+    /// colour of the mix is not to swing dab to dab with the hand's tremor, whatever the size and
+    /// the ink do.
+    mix_pressure: f32,
+    mix_pressure2: f32,
     /// How much of what lies under the stroke's dabs is its own paint, where they laid: its
     /// colour built there, dab over dab.
     pigment: f32,
@@ -733,6 +745,11 @@ impl Stroke {
             last_raw: [0.0; 3],
             distance_carry: 0.0,
             dab_count: 0,
+            vel_ema: 0.0,
+            vel_ema2: 0.0,
+            last_pressure: -1.0,
+            mix_pressure: 1.0,
+            mix_pressure2: 1.0,
             last_dab: [0.0; 2],
             pigment: 0.0,
             mask_mean: 0.85,
@@ -772,7 +789,8 @@ impl Stroke {
         for s in samples {
             let (x, y, pressure, ms) = (s[0], s[1], s[2], s[6]);
             // the pressure the dab lays with: a pen's as it came; a finger's or a mouse's made of
-            // how fast the hand goes, as the studio page makes one
+            // how fast the hand goes, as the studio page makes one — the speed followed over the
+            // last few samples, for the digitiser's sampling is not to swing it dab to dab
             let raw = match self.pointer {
                 1 => pressure.clamp(0.0, 1.0),
                 _ if pressure != 1.0 && pressure.is_finite() => pressure.clamp(0.0, 1.0),
@@ -780,11 +798,21 @@ impl Stroke {
                     let dt = (ms - self.last_raw[2]).max(1.0);
                     let dist = (x - self.last_raw[0]).hypot(y - self.last_raw[1]);
                     let velocity = dist / dt;
-                    let vel = (0.92 - velocity * 0.22).clamp(0.32, 0.95);
+                    self.vel_ema += (velocity - self.vel_ema) * 0.35;
+                    self.vel_ema2 += (self.vel_ema - self.vel_ema2) * 0.35;
+                    let vel = (0.92 - self.vel_ema2 * 0.22).clamp(0.32, 0.95);
                     vel * (0.45 + 0.55 * ((self.dab_count as f32 + 1.0) / 5.0).min(1.0))
                 }
             };
             self.last_raw = [x, y, ms];
+            // and the pressure the dab lays with no jump past this per sample either (the
+            // stroke's first sample sets it as it came)
+            let raw = if self.last_pressure < 0.0 {
+                raw
+            } else {
+                self.last_pressure + (raw - self.last_pressure).clamp(-0.06, 0.06)
+            };
+            self.last_pressure = raw;
             // where the stroke touches down, it lays its first dab at once, as the studio page's
             // first touch does
             if self.points.is_empty() {
@@ -861,13 +889,26 @@ impl Stroke {
         let density = p.min_density + (1.0 - p.min_density) * pressure.powf(1.15);
         let dab_density = (p.density * density).clamp(0.0, 1.0);
         let tip_mask_depth = if p.eraser { 0.5 } else { 0.45 };
+        // the pressure the mixing goes by, on the mean of the last few dabs: the colour of the
+        // mix follows the hand's pressure slowly, whatever the tremor does to a dab's own
+        if self.dab_count == 0 {
+            self.mix_pressure = pressure;
+            self.mix_pressure2 = pressure;
+        } else {
+            self.mix_pressure += (pressure - self.mix_pressure) * 0.25;
+            self.mix_pressure2 += (self.mix_pressure - self.mix_pressure2) * 0.25;
+            // and no jump past this per dab, whatever the input did: the colour of the mix glides
+            self.mix_pressure2 =
+                self.mix_pressure2.clamp(self.mix_pressure2 - 0.04, self.mix_pressure2 + 0.04);
+        }
+        let mix_p = self.mix_pressure2;
         // what the pressure bends: a light touch blends more and lays less watery, a heavy one
         // deposits clean
         let (bending, watery) = (
-            p.blending * p.curves[0].eval(pressure),
-            p.dilution * p.curves[1].eval(pressure),
+            p.blending * p.curves[0].eval(mix_p),
+            p.dilution * p.curves[1].eval(mix_p),
         );
-        let holding = p.persistence * p.curves[2].eval(pressure);
+        let holding = p.persistence * p.curves[2].eval(mix_p);
 
         let mut dab = Dab { x, y, diameter: radius * 2.0, opacity: self.opacity, ratio: 1.0, ..Dab::default() };
 
@@ -908,7 +949,7 @@ impl Stroke {
             // up as it came — so what it drags travels with it and trails out of the paint it
             // crossed, and what it lays mixes its own colour in by how much it drags.
             dab.flow = 1.0;
-            let drag = p.drag * p.curves[0].eval(pressure);
+            let drag = p.drag * p.curves[0].eval(mix_p);
             dab.flags = OWN_COLOUR | MOVES_PAINT | PICKS_FROM | PICKS_BEFORE | LAID_OVER;
             let back = radius * (1.0 + p.drag);
             let (dx, dy) = match self.points.len() {
