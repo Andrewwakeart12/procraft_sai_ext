@@ -93,6 +93,7 @@ enum Field {
     Eraser,
     KeepWet,
     Taps,
+    Capped,
 }
 
 /// The studio, while it is open.
@@ -226,6 +227,15 @@ impl Studio {
         push(
             &mut rows,
             &mut self.rows,
+            format!(
+                r#"{{ "type": "choice", "label": "How the stroke builds", "options": ["Each dab over the last", "Capped at the dab's ink (SAI)"], "chosen": {} }}"#,
+                usize::from(p.capped)
+            ),
+            Does::Set(Field::Capped),
+        );
+        push(
+            &mut rows,
+            &mut self.rows,
             r#"{{ "type": "button", "label": "Back to the brush as it was" }}"#.to_owned(),
             Does::Reset,
         );
@@ -268,6 +278,7 @@ impl Studio {
                     Field::Eraser => p.eraser = value >= 0.5,
                     Field::KeepWet => p.keep_wet = value >= 0.5,
                     Field::Taps => p.taps = if value >= 0.5 { 3 } else { 1 },
+                    Field::Capped => p.capped = value >= 0.5,
                     Field::Stabilizer => p.stabilizer = value.clamp(0.0, 10.0),
                     Field::MinSize => p.min_size = (value / 100.0).clamp(0.0, 1.0),
                     Field::Density => p.density = (value / 100.0).clamp(0.0, 1.0),

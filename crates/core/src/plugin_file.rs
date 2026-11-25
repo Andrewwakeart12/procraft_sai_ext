@@ -3114,10 +3114,10 @@ pub(crate) mod tests {
         bytes
     }
 
-    /// A brush of the SAI wet mix motor's data, version 2: the parameters, the paint mode, the
-    /// eraser, whether its strokes keep their paint wet, how many questions each dab asks, and
-    /// the three pressure curves (each empty for the pressure as it came). See
-    /// plugins/sai-wet-mix/src/motor.rs.
+    /// A brush of the SAI wet mix motor's data, version 3: the parameters, the paint mode, the
+    /// eraser, whether its strokes keep their paint wet, how many questions each dab asks,
+    /// whether the stroke's opacity is capped at the dab's ink, and the three pressure curves
+    /// (each empty for the pressure as it came). See plugins/sai-wet-mix/src/motor.rs.
     #[allow(clippy::too_many_arguments)]
     fn sai_data(
         size: f32,
@@ -3136,11 +3136,12 @@ pub(crate) mod tests {
         blur: f32,
         keep_wet: bool,
         taps: u8,
+        capped: bool,
         curves: [Option<&[(&str, &str)]>; 3],
     ) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(b"SAIMIX");
-        bytes.push(2);
+        bytes.push(3);
         for v in [size, min_size, density, min_density, hardness, blending, dilution, persistence, stabilizer, grain, drag, blur] {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
@@ -3148,6 +3149,7 @@ pub(crate) mod tests {
         bytes.push(u8::from(eraser));
         bytes.push(u8::from(keep_wet));
         bytes.push(taps);
+        bytes.push(u8::from(capped));
         for curve in curves {
             bytes.extend_from_slice(&curve.map(sai_curve).unwrap_or_else(|| vec![0]));
         }
@@ -3174,46 +3176,47 @@ pub(crate) mod tests {
             ..Brush::round_pen()
         };
         let none: Option<&[(&str, &str)]> = None;
+        let wet = sai_wet_curve();
         vec![
             brush(
                 "Pencil",
                 8.0,
-                sai_data(8.0, 0.25, 0.92, 0.20, 0.82, 0.12, 0.05, 0.20, 3.0, 0.42, 0, false, 0.0, 0.0, false, 1, [none, sai_wet_curve(), none]),
+                sai_data(8.0, 0.25, 0.92, 0.20, 0.82, 0.12, 0.05, 0.20, 3.0, 0.42, 0, false, 0.0, 0.0, false, 1, true, [none, wet, none]),
             ),
             brush(
                 "Brush",
                 34.0,
-                sai_data(34.0, 0.15, 0.78, 0.10, 0.45, 0.65, 0.35, 0.72, 4.0, 0.18, 0, false, 0.25, 0.05, true, 3, [none, sai_wet_curve(), none]),
+                sai_data(34.0, 0.15, 0.78, 0.10, 0.45, 0.65, 0.35, 0.72, 4.0, 0.18, 0, false, 0.25, 0.05, true, 3, true, [none, wet, none]),
             ),
             brush(
                 "Watercolour",
                 46.0,
-                sai_data(46.0, 0.20, 0.52, 0.05, 0.25, 0.82, 0.68, 0.85, 5.0, 0.28, 0, false, 0.40, 0.12, true, 3, [none, sai_wet_curve(), none]),
+                sai_data(46.0, 0.20, 0.52, 0.05, 0.25, 0.82, 0.68, 0.85, 5.0, 0.28, 0, false, 0.40, 0.12, true, 3, true, [none, wet, none]),
             ),
             brush(
                 "Acrylic",
                 38.0,
-                sai_data(38.0, 0.30, 0.95, 0.35, 0.75, 0.42, 0.12, 0.55, 3.0, 0.24, 1, false, 0.08, 0.0, true, 1, [none, none, none]),
+                sai_data(38.0, 0.30, 0.95, 0.35, 0.75, 0.42, 0.12, 0.55, 3.0, 0.24, 1, false, 0.08, 0.0, true, 1, true, [none, none, none]),
             ),
             brush(
                 "Blender",
                 48.0,
-                sai_data(48.0, 0.25, 0.45, 0.10, 0.12, 0.98, 0.94, 0.94, 6.0, 0.06, 0, false, 0.85, 0.30, true, 3, [none, sai_wet_curve(), none]),
+                sai_data(48.0, 0.25, 0.45, 0.10, 0.12, 0.98, 0.94, 0.94, 6.0, 0.06, 0, false, 0.85, 0.30, true, 3, true, [none, wet, none]),
             ),
             brush(
                 "Water",
                 50.0,
-                sai_data(50.0, 0.20, 0.35, 0.05, 0.12, 0.90, 0.85, 0.90, 5.0, 0.10, 0, false, 0.90, 0.45, false, 3, [none, sai_wet_curve(), none]),
+                sai_data(50.0, 0.20, 0.35, 0.05, 0.12, 0.90, 0.85, 0.90, 5.0, 0.10, 0, false, 0.90, 0.45, true, 3, true, [none, wet, none]),
             ),
             brush(
                 "Gradient",
                 40.0,
-                sai_data(40.0, 0.25, 0.70, 0.10, 0.30, 0.55, 0.50, 0.97, 5.0, 0.08, 0, false, 0.15, 0.08, true, 3, [none, sai_wet_curve(), none]),
+                sai_data(40.0, 0.25, 0.70, 0.10, 0.30, 0.55, 0.50, 0.97, 5.0, 0.08, 0, false, 0.15, 0.08, true, 3, true, [none, wet, none]),
             ),
             brush(
                 "Eraser",
                 36.0,
-                sai_data(36.0, 0.20, 0.90, 0.15, 0.65, 0.0, 0.0, 0.0, 4.0, 0.05, 0, true, 0.0, 0.0, false, 1, [none, none, none]),
+                sai_data(36.0, 0.20, 0.90, 0.15, 0.65, 0.0, 0.0, 0.0, 4.0, 0.05, 0, true, 0.0, 0.0, false, 1, false, [none, none, none]),
             ),
         ]
     }
@@ -3260,7 +3263,7 @@ pub(crate) mod tests {
             let Some((engine, data)) = &brush.engine else { panic!("{} has no engine", brush.name) };
             assert_eq!(engine, SAI_WET_MIX, "{}", brush.name);
             assert!(
-                data.starts_with(b"SAIMIX\x02") && data.len() > 6 + 1 + 48 + 4,
+                data.starts_with(b"SAIMIX\x03") && data.len() > 6 + 1 + 48 + 5,
                 "{}'s data isn't the motor's",
                 brush.name
             );

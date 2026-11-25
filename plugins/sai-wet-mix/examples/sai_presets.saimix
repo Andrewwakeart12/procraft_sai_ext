@@ -32,6 +32,7 @@ drag = 0.25
 blur = 0.05
 keep_wet = 1
 taps = 3
+capped = 1
 paint_mode = normal
 dilution_curve = 0:1.0, 1:0.0
 
@@ -50,6 +51,7 @@ drag = 0.40
 blur = 0.12
 keep_wet = 1
 taps = 3
+capped = 1
 paint_mode = normal
 dilution_curve = 0:1.0, 1:0.0
 
@@ -66,6 +68,7 @@ stabilizer = 3
 grain = 0.24
 drag = 0.08
 keep_wet = 1
+capped = 1
 paint_mode = vivid
 
 [Blender]
@@ -83,6 +86,7 @@ drag = 0.85
 blur = 0.30
 keep_wet = 1
 taps = 3
+capped = 1
 paint_mode = normal
 dilution_curve = 0:1.0, 1:0.0
 
@@ -101,6 +105,7 @@ drag = 0.90
 blur = 0.45
 keep_wet = 1
 taps = 3
+capped = 1
 paint_mode = normal
 dilution_curve = 0:1.0, 1:0.0
 
@@ -119,6 +124,7 @@ drag = 0.15
 blur = 0.08
 keep_wet = 1
 taps = 3
+capped = 1
 paint_mode = normal
 dilution_curve = 0:1.0, 1:0.0
 

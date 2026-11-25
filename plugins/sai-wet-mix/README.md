@@ -12,21 +12,21 @@ comes with a set of its brushes (Pencil, Brush, Watercolour, Acrylic, Blender, E
   both ways, and the mixing maths — the reservoir, the pickup, the deposit — works on linear RGB,
   mixed in OKLab. This is why SAI's blending stays clean where an sRGB engine turns grey, and why
   blue and red make a vivid purple that a plain linear mix would darken.
-- **A wet reservoir.** Each brush holds a colour of its own, what the foreground colour and the
-  canvas have made of each other: at the stroke's first dab it picks up from the canvas under
-  where the stroke starts (`Blending` × how much paint is there); at each dab after it picks up
-  again where it lands, and holds what it has as long as `Persistence` says before the foreground
-  colour takes over. High persistence keeps a stroke following what it finds; low persistence
-  reloads the brush's own colour fast. What a dab reads of the canvas is the canvas as it was
-  before the dab laid over it: the dab's own paint is taken back out of what is told, so a stroke
-  dragging over its own work keeps mixing with what lies under it.
+- **A wet reservoir, as SAI's is.** Each brush holds a colour of its own. Where there is paint
+  under the dab, what the canvas and the foreground colour make together (`Blending` says how
+  much of each: at 100% blending the brush paints the canvas's colour alone, at 0% its own) is
+  what the brush leans towards, and `Persistence` is the pace it takes that on — the higher it
+  is, the longer the brush's colour resists shifting. Over blank canvas neither blending nor
+  persistence act: the brush keeps its load and lays it for as long as the stroke goes, so a
+  colour mixed at an edge follows the brush out of it. What a dab reads of the canvas is the
+  canvas as it was before the dab laid over it: the dab's own paint is taken back out of what is
+  told, so a stroke dragging over its own work keeps mixing with what lies under it.
 - **Pressure maps the mixing.** `Blending`, `Dilution` and `Persistence` each go through a
   pressure curve of the brush's own: a light touch blends more and lays less, a heavy one
   deposits clean, as SAI's watercolour does. The curves are points from 0 to 1 across and up,
   kept with the brush.
-- **Dilution.** How watery the paint lays: it thins the ink a dab deposits while the wet mixing
-  keeps working. Over empty canvas, high-Blending brushes hold their deposit back so a wet brush
-  dragged out of a shape leaves no hard blob (the studio page's empty-canvas taper).
+- **Dilution.** The one gate on painting where there is no paint: 0 lays at the brush's full
+  ink over blank canvas, 100 lays nothing there at all. Over paint it does nothing, as in SAI.
 - **Pressure.** A pen's pressure maps the dab's size by `min_size + (1 − min_size) · p^0.85` and
   its ink by `min_density + (1 − min_density) · p^1.15`. A finger's or a mouse's has none, so one
   is made of how fast the hand goes (slow presses full, fast strokes taper thinner), as the studio
@@ -42,11 +42,13 @@ comes with a set of its brushes (Pencil, Brush, Watercolour, Acrylic, Blender, E
   carries what the canvas held a little way back along the path as the stroke found it — the paint
   the brush picked up as it came — laid whole over what is there, so what it drags travels with it
   and trails out of the paint it crossed, and its own colour mixes into what it carries by how
-  much it drags. The trail graduates from the colour it dragged towards what the brush holds, as a
-  wet brush's does. What the carry picks up is softened by `Blur`.
+  much it drags. What the carry picks up is softened by `Blur`.
 - **Wet paint.** Where a dragging brush keeps its paint wet (`Keep wet`), its strokes keep what
   they lay with the layer between strokes, so paint piles up and the strokes after meet it, and
   it dries only when another operation touches the layer.
+- **The build.** Where the brush caps its stroke at the dab's ink (`Capped`), the stroke's
+  opacity never rises past the dab's density, as SAI's density caps a stroke; otherwise each dab
+  builds over the last towards the opacity slider.
 - **Paint modes.** Normal lays the reservoir; Vivid lifts its chroma (its luminance kept); Multiply
   lays the stroke with the layer's multiply mode.
 - **The eraser.** Takes paint away with the same hardness profile and tooth, its mixing off.
@@ -93,6 +95,7 @@ drag = 0.40         ; how much the dabs drag the paint under them, 0..1
 blur = 0.12         ; how much what a dragging dab picks up is softened, 0..1
 keep_wet = 1        ; 1 to keep the paint wet with the layer between strokes
 taps = 3            ; 1 asks a dab's middle, 3 its middle and its two sides
+capped = 1          ; 1 to cap the stroke's opacity at the dab's ink, as SAI's density does
 paint_mode = normal ; normal, vivid or multiply
 eraser = 0          ; 1 to take paint away
 ```
@@ -108,10 +111,10 @@ persistence_curve = 0:0.5, 1:1.0
 ```
 
 A brush's data (`Engine/Data.bin` of its folder in a set, or what an import made) is the same
-numbers packed: `SAIMIX`, a version byte (2), the twelve reals little-endian, then the paint mode,
-the eraser, keep wet and taps, bytes, then the three curves, each its count and its points, a byte
-across and a byte up a point. Version 1's brushes (the ten reals and two bytes alone) read with
-none of the newer settings, as they always drew.
+numbers packed: `SAIMIX`, a version byte (3), the twelve reals little-endian, then the paint mode,
+the eraser, keep wet, taps and capped, bytes, then the three curves, each its count and its
+points, a byte across and a byte up a point. Version 1's and 2's brushes read with none of the
+newer settings, as they always drew.
 
 ## The set it comes with
 
@@ -131,6 +134,9 @@ write_the_sai_brushes -- --ignored`, then `python tools/pack_plugin.py --bundle`
   and its paint stays wet.
 - **Gradient** — made for blends: it asks both sides of each dab, holds what it picks up almost
   for good, and drags lightly.
+
+All but the eraser cap their stroke's opacity at the dab's ink, as SAI's density does; the
+studio's "How the stroke builds" turns that off per brush.
 - **Eraser** — the same hardness and tooth, taking paint away.
 
 Each brush's folder keeps the engine's name and its data in `Engine/`, so the brush comes back as
