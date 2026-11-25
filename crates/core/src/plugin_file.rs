@@ -3102,8 +3102,23 @@ pub(crate) mod tests {
     /// The id the SAI wet mix plugin's engine goes by.
     const SAI_WET_MIX: &str = "io.github.artcraftandroid.sai-wet-mix.sai";
 
-    /// A brush of the SAI wet mix motor's data: the parameters, as the plugin's `Engine/Data.bin`
-    /// keeps them (see plugins/sai-wet-mix/src/motor.rs).
+    /// A pressure curve, as the brush's data keeps it: the points, 0..1 across and up.
+    fn sai_curve(points: &[(&str, &str)]) -> Vec<u8> {
+        let mut bytes = vec![points.len().min(255) as u8];
+        for (x, y) in points {
+            let x: f32 = x.parse().unwrap_or(0.0);
+            let y: f32 = y.parse().unwrap_or(0.0);
+            bytes.push((x * 255.0 + 0.5) as u8);
+            bytes.push((y * 255.0 + 0.5) as u8);
+        }
+        bytes
+    }
+
+    /// A brush of the SAI wet mix motor's data, version 2: the parameters, the paint mode, the
+    /// eraser, whether its strokes keep their paint wet, how many questions each dab asks, and
+    /// the three pressure curves (each empty for the pressure as it came). See
+    /// plugins/sai-wet-mix/src/motor.rs.
+    #[allow(clippy::too_many_arguments)]
     fn sai_data(
         size: f32,
         min_size: f32,
@@ -3117,21 +3132,37 @@ pub(crate) mod tests {
         grain: f32,
         paint_mode: u8,
         eraser: bool,
+        drag: f32,
+        blur: f32,
+        keep_wet: bool,
+        taps: u8,
+        curves: [Option<&[(&str, &str)]>; 3],
     ) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(b"SAIMIX");
-        bytes.push(1);
-        for v in [size, min_size, density, min_density, hardness, blending, dilution, persistence, stabilizer, grain] {
+        bytes.push(2);
+        for v in [size, min_size, density, min_density, hardness, blending, dilution, persistence, stabilizer, grain, drag, blur] {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
         bytes.push(paint_mode);
         bytes.push(u8::from(eraser));
+        bytes.push(u8::from(keep_wet));
+        bytes.push(taps);
+        for curve in curves {
+            bytes.extend_from_slice(&curve.map(sai_curve).unwrap_or_else(|| vec![0]));
+        }
         bytes
     }
 
-    /// The SAI wet mix brushes, the set the plugin's `brushes.brushset` holds: the motor's six
-    /// presets (see the studio page's `BRUSH_PRESETS`), each drawn by the plugin's engine, whose
-    /// data its parameters are.
+    /// A wet brush's dilution, SAI's way: full at a light pen, gone at a heavy one, so a light
+    /// touch washes and blends and a heavy one lays.
+    fn sai_wet_curve() -> Option<&'static [(&'static str, &'static str)]> {
+        Some(&[("0.0", "1.0"), ("1.0", "0.0")])
+    }
+
+    /// The SAI wet mix brushes, the set the plugin's `brushes.brushset` holds: the motor's
+    /// presets (see the studio page's `BRUSH_PRESETS`, and the wet ones the motor drags with),
+    /// each drawn by the plugin's engine, whose data its parameters are.
     pub(crate) fn sai_brushes() -> Vec<procraft_engine::brush::Brush> {
         use procraft_engine::brush::{Brush, OutsideBrush};
         let brush = |name: &str, size: f32, data: Vec<u8>| Brush {
@@ -3142,13 +3173,48 @@ pub(crate) mod tests {
             engine: Some(OutsideBrush { engine: SAI_WET_MIX.to_owned(), data: data.into() }),
             ..Brush::round_pen()
         };
+        let none: Option<&[(&str, &str)]> = None;
         vec![
-            brush("Pencil", 8.0, sai_data(8.0, 0.25, 0.92, 0.20, 0.82, 0.12, 0.05, 0.20, 3.0, 0.42, 0, false)),
-            brush("Brush", 34.0, sai_data(34.0, 0.15, 0.78, 0.10, 0.45, 0.65, 0.35, 0.72, 4.0, 0.18, 0, false)),
-            brush("Watercolour", 46.0, sai_data(46.0, 0.20, 0.52, 0.05, 0.25, 0.82, 0.68, 0.85, 5.0, 0.28, 0, false)),
-            brush("Acrylic", 38.0, sai_data(38.0, 0.30, 0.95, 0.35, 0.75, 0.42, 0.12, 0.55, 3.0, 0.24, 1, false)),
-            brush("Blender", 48.0, sai_data(48.0, 0.25, 0.45, 0.10, 0.12, 0.98, 0.94, 0.94, 6.0, 0.06, 0, false)),
-            brush("Eraser", 36.0, sai_data(36.0, 0.20, 0.90, 0.15, 0.65, 0.0, 0.0, 0.0, 4.0, 0.05, 0, true)),
+            brush(
+                "Pencil",
+                8.0,
+                sai_data(8.0, 0.25, 0.92, 0.20, 0.82, 0.12, 0.05, 0.20, 3.0, 0.42, 0, false, 0.0, 0.0, false, 1, [none, sai_wet_curve(), none]),
+            ),
+            brush(
+                "Brush",
+                34.0,
+                sai_data(34.0, 0.15, 0.78, 0.10, 0.45, 0.65, 0.35, 0.72, 4.0, 0.18, 0, false, 0.25, 0.05, true, 3, [none, sai_wet_curve(), none]),
+            ),
+            brush(
+                "Watercolour",
+                46.0,
+                sai_data(46.0, 0.20, 0.52, 0.05, 0.25, 0.82, 0.68, 0.85, 5.0, 0.28, 0, false, 0.40, 0.12, true, 3, [none, sai_wet_curve(), none]),
+            ),
+            brush(
+                "Acrylic",
+                38.0,
+                sai_data(38.0, 0.30, 0.95, 0.35, 0.75, 0.42, 0.12, 0.55, 3.0, 0.24, 1, false, 0.08, 0.0, true, 1, [none, none, none]),
+            ),
+            brush(
+                "Blender",
+                48.0,
+                sai_data(48.0, 0.25, 0.45, 0.10, 0.12, 0.98, 0.94, 0.94, 6.0, 0.06, 0, false, 0.85, 0.30, true, 3, [none, sai_wet_curve(), none]),
+            ),
+            brush(
+                "Water",
+                50.0,
+                sai_data(50.0, 0.20, 0.35, 0.05, 0.12, 0.90, 0.85, 0.90, 5.0, 0.10, 0, false, 0.90, 0.45, false, 3, [none, sai_wet_curve(), none]),
+            ),
+            brush(
+                "Gradient",
+                40.0,
+                sai_data(40.0, 0.25, 0.70, 0.10, 0.30, 0.55, 0.50, 0.97, 5.0, 0.08, 0, false, 0.15, 0.08, true, 3, [none, sai_wet_curve(), none]),
+            ),
+            brush(
+                "Eraser",
+                36.0,
+                sai_data(36.0, 0.20, 0.90, 0.15, 0.65, 0.0, 0.0, 0.0, 4.0, 0.05, 0, true, 0.0, 0.0, false, 1, [none, none, none]),
+            ),
         ]
     }
 
@@ -3188,13 +3254,13 @@ pub(crate) mod tests {
         let kept = std::fs::read(sai_brushes_path()).unwrap();
         assert!(kept == made, "plugins/sai-wet-mix/{BRUSH_SET} is old: write_the_sai_brushes, then pack it");
         let (name, brushes) = procraft_engine::brushfile::read_set(&kept).unwrap();
-        assert_eq!((name.as_str(), brushes.len()), ("SAI Wet Mix", 6));
+        assert_eq!((name.as_str(), brushes.len()), ("SAI Wet Mix", 8));
         // each brush drawn by the plugin's engine, its data kept as it is
         for brush in &brushes {
             let Some((engine, data)) = &brush.engine else { panic!("{} has no engine", brush.name) };
             assert_eq!(engine, SAI_WET_MIX, "{}", brush.name);
             assert!(
-                data.starts_with(b"SAIMIX") && data.len() == 6 + 1 + 40 + 2,
+                data.starts_with(b"SAIMIX\x02") && data.len() > 6 + 1 + 48 + 4,
                 "{}'s data isn't the motor's",
                 brush.name
             );

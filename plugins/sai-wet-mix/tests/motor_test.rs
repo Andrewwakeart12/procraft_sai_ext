@@ -1,0 +1,91 @@
+use sai_wet_mix::motor::*;
+
+fn under_square(colour: [u8; 4], side: u32) -> Under {
+    let mut pixels = Vec::new();
+    for _ in 0..side * side {
+        pixels.extend_from_slice(&colour);
+    }
+    let bytes = {
+        let mut b = Vec::new();
+        b.extend_from_slice(&0_i32.to_le_bytes());
+        b.extend_from_slice(&0_i32.to_le_bytes());
+        b.extend_from_slice(&side.to_le_bytes());
+        b.extend_from_slice(&pixels);
+        b
+    };
+    Under::read(&bytes).unwrap()
+}
+
+#[test]
+fn initial_pickup_mixes_the_canvas() {
+    let p = Params { blending: 0.65, dilution: 0.35, persistence: 0.72, ..Params::default() };
+    // blue canvas, blue colour: the reservoir is blue
+    let mut s = Stroke::new(p, [0.0, 0.0, 1.0], 1.0, 34.0, 0, 1, Some(under_square([0, 0, 255, 255], 256)));
+    assert!(s.brush[0] < 0.001 && s.brush[2] > 0.999, "blue on blue is blue: {:?}", s.brush);
+    // a dab asks what lies under it, and the red it finds is told back: the reservoir moves to
+    // purple
+    s.add(&[[100.0, 100.0, 1.0, 0.0, 0.0, 0.0, 0.0]]);
+    let asks = s.out.iter().filter(|d| d.flags & TELLS_UNDER != 0).count();
+    assert!(asks > 0, "it asks");
+    s.told(&vec![[1.0, 0.0, 0.0, 1.0]; asks]);
+    println!("after red: {:?}", s.brush);
+    assert!(s.brush[0] > 0.2, "red picked up: {:?}", s.brush);
+    assert!(s.brush[2] > 0.2, "blue kept: {:?}", s.brush);
+}
+
+#[test]
+fn stamps_carry_the_reservoir_and_drag() {
+    let p = Params { blending: 0.65, dilution: 0.35, persistence: 0.72, drag: 0.25, blur: 0.05, taps: 3, ..Params::default() };
+    let mut s = Stroke::new(p, [0.0, 0.0, 1.0], 1.0, 34.0, 0, 1, None);
+    let samples: Vec<[f32; 7]> = (0..8).map(|i| [100.0 + i as f32 * 4.0, 100.0, 1.0, 0.0, 0.0, 0.0, i as f32 * 8.0]).collect();
+    s.add(&samples);
+    let paint: Vec<&Dab> = s.out.iter().filter(|d| d.flags & TELLS_UNDER == 0).collect();
+    let asks = s.out.iter().filter(|d| d.flags & TELLS_UNDER != 0).count();
+    assert!(asks > 0, "it asks what lies under its dabs");
+    assert!(paint.iter().all(|d| d.flags & OWN_COLOUR != 0), "own colour");
+    assert!(paint.iter().all(|d| d.flags & MOVES_PAINT != 0 && d.flags & PICKS_BEFORE != 0), "it drags: {:?}", paint.first().map(|d| d.flags));
+    let drag = paint.first().unwrap();
+    assert!((drag.paint_share - 0.75).abs() < 0.01, "the share of its colour: {}", drag.paint_share);
+    // mixing: the taps answered red, the next dabs are purple
+    let told: Vec<[f32; 4]> = std::iter::repeat([1.0, 0.0, 0.0, 1.0]).take(asks).collect();
+    s.out.clear();
+    s.told(&told);
+    s.add(&samples);
+    let purple = s.out.iter().find(|d| d.flags & TELLS_UNDER == 0).unwrap();
+    println!("after red told: {:?}", purple.colour);
+    assert!(purple.colour[0] > 0.2, "the next dabs carry the red: {:?}", purple.colour);
+}
+
+#[test]
+fn the_brush_preset_s_mix_over_red_reaches_purple() {
+    // the Brush's preset as the brushset keeps it
+    let curve = || {
+        let mut c = vec![2u8];
+        for (x, y) in [(0u8, 255u8), (255, 0)] { c.push(x); c.push(y); }
+        c
+    };
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"SAIMIX"); bytes.push(2);
+    for v in [34.0f32, 0.15, 0.78, 0.10, 0.45, 0.65, 0.35, 0.72, 4.0, 0.18, 0.25, 0.05] {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    bytes.push(0); bytes.push(0); bytes.push(1); bytes.push(3);
+    bytes.extend_from_slice(&vec![0]); bytes.extend_from_slice(&curve()); bytes.extend_from_slice(&vec![0]);
+    let p = Params::read(&bytes).unwrap();
+    let mut s = Stroke::new(p, [0.0, 0.0, 1.0], 1.0, 34.0, 0, 1, Some(under_square([0, 0, 255, 255], 256)));
+    // 40 dabs, each told the red it asked about
+    for step in 0..40 {
+        let samples: Vec<[f32; 7]> = (0..1).map(|i| [100.0 + (step * 4 + i) as f32 * 4.0, 100.0, 1.0, 0.0, 0.0, 0.0, (step * 4 + i) as f32 * 8.0]).collect();
+        s.out.clear();
+        s.add(&samples);
+        let asks = s.out.iter().filter(|d| d.flags & TELLS_UNDER != 0).count();
+        let told: Vec<[f32; 4]> = std::iter::repeat([1.0, 0.0, 0.0, 1.0]).take(asks).collect();
+        s.told(&told);
+        if step % 8 == 0 {
+            let laid = s.out.iter().find(|d| d.flags & TELLS_UNDER == 0).unwrap();
+            println!("dab {step}: reservoir {:?} laid {:?}", s.brush, laid.colour);
+        }
+    }
+    println!("final reservoir: {:?}", s.brush);
+    assert!(s.brush[0] > 0.35, "a brush over red for a stroke's length is mostly red: {:?}", s.brush);
+}

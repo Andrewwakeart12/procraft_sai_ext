@@ -12,8 +12,9 @@
 //!   persistence, the pressure-mapped size and density, the stabiliser and the spline — dab by
 //!   dab, each asking the colours under where it lands. See `motor.rs`.
 
-mod motor;
+pub mod motor;
 mod rec;
+mod studio;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -22,7 +23,8 @@ use motor::{Params, Stroke};
 use rec::{fields, f32_of, f32s, u32_of, u64_of};
 
 /// What it holds between calls: what the app hands over and takes back, the brushes it has read by
-/// the app's ids for them (the latest last), and the strokes being drawn.
+/// the app's ids for them (the latest last), the strokes being drawn, and its studio while it is
+/// open.
 #[derive(Default)]
 struct State {
     input: Vec<u8>,
@@ -30,6 +32,7 @@ struct State {
     brushes: Vec<(u64, Rc<Params>)>,
     strokes: Vec<(i32, Stroke)>,
     next_stroke: i32,
+    studio: studio::Studio,
 }
 
 /// How many brushes it keeps read, and strokes open at once.
@@ -169,7 +172,7 @@ pub extern "C" fn procraft_brush_begin(len: i32) -> i32 {
         // the size it lays at: the slider's, held to the brush's own (the app keeps its brush's
         // size in its data for this)
         let _ = (start_diameter, turn, seed, secondary);
-        s.strokes.push((number, Stroke::new(*p, colour, opacity, diameter.max(1.0), tool, pointer, under)));
+        s.strokes.push((number, Stroke::new((*p).clone(), colour, opacity, diameter.max(1.0), tool, pointer, under)));
         number
     })
 }
@@ -241,4 +244,18 @@ pub extern "C" fn procraft_brush_end(stroke: i32) -> i32 {
         strokes.retain(|(n, _)| *n != stroke);
         laid
     })
+}
+
+/// The action: the SAI wet mix brush studio, on the brush the app hands over.
+#[unsafe(no_mangle)]
+pub extern "C" fn procraft_action(_index: i32) -> i32 {
+    with(|s| s.studio.open());
+    0
+}
+
+/// A touch on the studio's panel.
+#[unsafe(no_mangle)]
+pub extern "C" fn procraft_panel_event(row: i32, value: f32) -> i32 {
+    with(|s| s.studio.touched(usize::try_from(row).unwrap_or(usize::MAX), value));
+    0
 }

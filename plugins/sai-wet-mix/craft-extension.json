@@ -7,9 +7,10 @@
   "publisher": { "name": "ProCraft" },
   "description": "Paint Tool SAI-style wet-mix brushes: linear-light mixing with a brush reservoir (blending, dilution, persistence), pressure-mapped size and density, paper tooth.",
   "compat": { "procraft": { "interface": 14 } },
-  "permissions": [],
+  "permissions": ["panel", "brush.data"],
   "hooks": [],
+  "actions": [{ "key": "studio", "label": "SAI wet mix brush studio" }],
   "brush_engines": [
-    { "key": "sai", "label": "SAI wet mix", "accepts": ["saimix"] }
+    { "key": "sai", "label": "SAI wet mix", "accepts": ["saimix"], "studio": "studio" }
   ]
 }

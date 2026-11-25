@@ -1136,6 +1136,9 @@ impl crate::State {
                     canvas.read_layer_part(gpu, layer, rect).map_or([0.0; 4], |p| colours_under(a, &p, rect))
                 }
             };
+            if std::env::var("PROCRAFT_SAI_DEBUG").is_ok() {
+                eprintln!("told under ({:.1},{:.1}) r {:.1}: {:?} (all {all:?})", a.x, a.y, a.radius, colours);
+            }
             told.extend(colours.iter().flat_map(|c| c.to_le_bytes()));
         }
         core.lock().unwrap_or_else(|e| e.into_inner()).told.extend(told);
@@ -2358,38 +2361,80 @@ mod tests {
             std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins/sai-wet-mix/brushes.brushset")).unwrap();
         let read = crate::read_brushes(set_bytes, Some("sai.brushset".to_owned())).unwrap();
         let set = s.add_brushes_read(read, 0).unwrap();
-        // its Brush: the wet mixer with blending .65, dilution .35, persistence .72
-        assert!(s.select_brush(set, 1));
-        s.wait_for_look();
 
-        // red on the layer first, a band the stroke goes over
+        // a brush of the motor's across a red band in blue: where it lays, what it found and what
+        // it carries have made a third colour. The Pencil (which mixes pigment alone, faintly)
+        // first, then the wet ones, which drag too; the band repainted for each.
+        for (index, name, red_at_least, blue_at_least) in [
+            (0usize, "Pencil", 10, 200),
+            (1, "Brush", 100, 60),
+            (2, "Watercolour", 100, 30),
+            (4, "Blender", 150, 0),
+            (5, "Water", 150, 0),
+        ] {
+            // the band painted by a plain mixer, whichever brush the last iteration left chosen
+            assert!(s.select_brush(set, 0), "Pencil for the band");
+            s.wait_for_look();
+            s.set_color(1.0, 0.0, 0.0);
+            s.set_brush_size(0.5);
+            let band: Vec<PenSample> =
+                (0..=60).map(|i| crate::tests::sample(50.0 + i as f32 * 5.0, 200.0, f64::from(i) * 8.0)).collect();
+            s.stroke_begin(PointerKind::Stylus, band[..1].to_vec());
+            s.stroke_add(band[1..].to_vec());
+            s.stroke_end(vec![]);
+
+            assert!(s.select_brush(set, index as u32), "{name}");
+            s.wait_for_look();
+            s.set_brush_size(0.5);
+            s.set_color(0.0, 0.0, 1.0);
+            let across: Vec<PenSample> =
+                (0..=60).map(|i| crate::tests::sample(100.0 + i as f32 * 4.0, 200.0, f64::from(i) * 8.0)).collect();
+            s.stroke_begin(PointerKind::Stylus, across[..1].to_vec());
+            for some in across[1..].chunks(8) {
+                s.stroke_add(some.to_vec());
+            }
+            s.stroke_end(vec![]);
+            let pixel = crate::tests::pixel(&s, 200, 200);
+            eprintln!("{name} over the band: {pixel:?}");
+            assert!(pixel[0] >= red_at_least, "{name} over red picked red up: {pixel:?}");
+            assert!(pixel[2] > blue_at_least, "{name} over red keeps its own blue: {pixel:?}");
+            // the stroke's own and the band's, for the next brush
+            s.undo();
+            s.undo();
+        }
+
+        // a wet brush dragging out of the band carries the colour it found with it, as a wet
+        // brush does: the Water's stroke leaves the band downward, and red follows it out. The
+        // band is painted wide, by the Brush at its full size.
+        assert!(s.select_brush(set, 1), "Brush for the band");
+        s.wait_for_look();
         s.set_color(1.0, 0.0, 0.0);
-        s.set_brush_size(0.5);
-        let band: Vec<PenSample> = (0..=60).map(|i| crate::tests::sample(50.0 + i as f32 * 5.0, 200.0, f64::from(i) * 8.0)).collect();
+        s.set_brush_size(1.0);
+        let band: Vec<PenSample> =
+            (0..=60).map(|i| crate::tests::sample(50.0 + i as f32 * 5.0, 200.0, f64::from(i) * 8.0)).collect();
         s.stroke_begin(PointerKind::Stylus, band[..1].to_vec());
         s.stroke_add(band[1..].to_vec());
         s.stroke_end(vec![]);
-
-        // the motor's brush across it in blue: where it lays, what it found and what it carries
-        // have made a third colour
-        s.set_color(0.0, 0.0, 1.0);
-        assert!(s.select_brush(set, 1));
+        assert!(s.select_brush(set, 5), "Water");
         s.wait_for_look();
-        let across: Vec<PenSample> =
-            (0..=60).map(|i| crate::tests::sample(100.0 + i as f32 * 4.0, 200.0, f64::from(i) * 8.0)).collect();
-        s.stroke_begin(PointerKind::Stylus, across[..1].to_vec());
-        for some in across[1..].chunks(8) {
+        s.set_brush_size(0.5);
+        s.set_color(0.0, 0.0, 1.0);
+        let down: Vec<PenSample> =
+            (0..=50).map(|i| crate::tests::sample(200.0, 190.0 + i as f32 * 3.0, f64::from(i) * 8.0)).collect();
+        s.stroke_begin(PointerKind::Stylus, down[..1].to_vec());
+        for some in down[1..].chunks(8) {
             s.stroke_add(some.to_vec());
         }
         s.stroke_end(vec![]);
-        let pixel = crate::tests::pixel(&s, 200, 200);
-        eprintln!("over the band: {pixel:?}");
-        assert!(pixel[0] > 120, "what it laid over red picked red up: {pixel:?}");
-        assert!(pixel[2] > 80, "what it laid over red keeps its own blue: {pixel:?}");
-        assert!(pixel[0] < 250 && pixel[2] < 250, "a mix of the two, not one alone: {pixel:?}");
-        let late = crate::tests::pixel(&s, 300, 200);
-        eprintln!("further along: {late:?}");
-        assert!(late[0] > 120 && late[2] > 80, "mixing along the stroke too: {late:?}");
+        // the trail: red carried out of the band near its edge, graduating towards what the
+        // brush holds further down, as a wet brush's trail does
+        let near = crate::tests::pixel(&s, 200, 244);
+        let mid = crate::tests::pixel(&s, 200, 272);
+        let far = crate::tests::pixel(&s, 200, 300);
+        eprintln!("dragged out of the band: near {near:?}, mid {mid:?}, far {far:?}");
+        assert!(near[0] > 100 && near[0] > near[2], "the wet brush carried the red it found out of the band: {near:?}");
+        assert!(mid[0] > 60, "the trail keeps going: {mid:?}");
+        assert!(far[2] > near[2] || far[0] < near[0], "the trail graduates towards what the brush holds: near {near:?}, far {far:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1,15 +1,23 @@
 //! The SAI-style wet-mix motor, as the studio page (`sai_style_wet_mix_brush_motor_studio.html`)
 //! draws it, as a brush engine's strokes and dabs.
 //!
-//! - All mixing is in linear light: the colours the app hands over (sRGB 0..1, the layer's pixels
-//!   as it stores them) go through the sRGB transfer both ways, and the wet reservoir, the pickup
-//!   and the compositing maths work on linear RGB.
+//! - All mixing is in linear light, and the reservoir's mixing is in OKLab, so a long mix keeps
+//!   its chroma: blue and red make a vivid purple, and gradients stay true. The colours the app
+//!   hands over (sRGB 0..1, the layer's pixels as it stores them) go through the sRGB transfer
+//!   both ways.
 //! - A stroke's samples walk a Catmull-Rom spline (eased by a stabiliser like the studio's), laying
 //!   dabs as far apart as a share of the dab's radius carries, and each dab asks the colours under
-//!   where it lands (the app's `tells under` dabs), which answer before the stroke's next samples:
-//!   the reservoir is a batch late at most, as the app's guide says.
-//! - The brush keeps no paint with its layer: every stroke is dry the moment it is laid, as SAI's
-//!   brushes are.
+//!   where it lands (the app's `tells under` dabs, up to three of them: its middle and its two
+//!   sides along the stroke, so a stroke crossing a colour's edge carries the gradient it finds),
+//!   which answer before the stroke's next samples: the reservoir is a batch late at most.
+//! - Blending, dilution and persistence are mapped by the pen's pressure through the brush's own
+//!   curves: a light touch blends more and lays less, a heavy one deposits, as SAI's does.
+//! - Where the brush drags (its `drag`), its dabs move the paint under them as a wet brush does:
+//!   the GPU's smudge carries what lies behind the stroke to the dab, laid over what is there,
+//!   blurred as softly as the brush's `blur` says, mixed with the reservoir by how much of what
+//!   it lays is its own colour.
+//! - Where the brush keeps its paint wet (`keep wet`), its strokes keep what they lay with the
+//!   layer between strokes, so paint piles up and the strokes after meet it, as real paint does.
 
 use crate::rec::Record;
 
@@ -17,8 +25,90 @@ use crate::rec::Record;
 // Brush parameters
 // ---------------------------------------------------------------------------
 
+/// A pressure curve: points from 0 to 1 across (the pen's pressure), 0 to 1 up (what a control
+/// makes of it), straight between them. Without points, the pressure as it came.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Curve {
+    pub points: Vec<(f32, f32)>,
+}
+
+impl Curve {
+    pub const IDENTITY: Curve = Curve { points: Vec::new() };
+
+    /// A curve that leans backwards: full at a light pen, falling to `end` at a heavy one (a wet
+    /// brush's dilution does this: a light touch washes, a heavy one lays).
+    pub fn backwards(end: f32) -> Curve {
+        Curve { points: vec![(0.0, 1.0), (1.0, end.clamp(0.0, 1.0))] }
+    }
+
+    pub fn eval(&self, p: f32) -> f32 {
+        if self.points.is_empty() {
+            return p.clamp(0.0, 1.0);
+        }
+        let p = p.clamp(0.0, 1.0);
+        let mut last = (0.0_f32, self.points[0].1);
+        for &(x, y) in &self.points {
+            if p <= x {
+                let (x0, y0) = last;
+                let t = if x > x0 { (p - x0) / (x - x0) } else { 0.0 };
+                return y0 + (y - y0) * t.clamp(0.0, 1.0);
+            }
+            last = (x, y);
+        }
+        last.1
+    }
+
+    /// The curve from `key = value` text: `0:1.0, 0.5:0.9, 1:0.6`.
+    fn from_text(value: &str) -> Option<Curve> {
+        let mut points = Vec::new();
+        for part in value.split(',') {
+            let (x, y) = part.trim().split_once(':')?;
+            points.push((x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?));
+        }
+        if points.len() < 2 {
+            return None;
+        }
+        Some(Curve { points })
+    }
+
+    /// The curve's points, held to 0..1 across and up, rising across, at most 16 of them.
+    fn tidy(mut points: Vec<(f32, f32)>) -> Curve {
+        points.retain(|(x, y)| x.is_finite() && y.is_finite());
+        points.sort_by(|a, b| a.0.total_cmp(&b.0));
+        points.dedup_by(|a, b| (a.0 - b.0).abs() < 0.001);
+        points.truncate(16);
+        let points =
+            points.into_iter().map(|(x, y)| (unit(x), unit(y))).collect::<Vec<_>>();
+        if points.len() < 2 {
+            return Curve { points: Vec::new() };
+        }
+        Curve { points }
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        out.push(self.points.len().min(255) as u8);
+        for &(x, y) in &self.points {
+            out.push((x * 255.0 + 0.5) as u8);
+            out.push((y * 255.0 + 0.5) as u8);
+        }
+    }
+
+    fn read(bytes: &mut impl Iterator<Item = u8>) -> Curve {
+        let mut points = Vec::new();
+        let n = bytes.next().unwrap_or(0).min(16) as usize;
+        for _ in 0..n {
+            let (x, y) = match (bytes.next(), bytes.next()) {
+                (Some(x), Some(y)) => (f32::from(x) / 255.0, f32::from(y) / 255.0),
+                _ => break,
+            };
+            points.push((x, y));
+        }
+        Curve { points }
+    }
+}
+
 /// What a brush of the motor is set to, as its data keeps it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Params {
     /// The brush's size at full pressure, canvas pixels of diameter (the size slider's own, where
     /// the app's goes by, is handed to a stroke as it begins).
@@ -31,20 +121,34 @@ pub struct Params {
     pub min_density: f32,
     /// The edge of the dab: 0 soft all the way in, 1 hard at the rim.
     pub hardness: f32,
-    /// How much paint the bristles pick up from the canvas, 0..1.
+    /// How much paint the bristles pick up from the canvas, 0..1, as the pressure curve bends it.
     pub blending: f32,
-    /// How watery the paint lays, 0..1.
+    /// How watery the paint lays, 0..1, as the pressure curve bends it.
     pub dilution: f32,
-    /// How long the brush holds what it has picked up before the foreground colour takes over, 0..1.
+    /// How long the brush holds what it has picked up before the foreground colour takes over,
+    /// 0..1, as the pressure curve bends it.
     pub persistence: f32,
     /// How much the stroke's path is smoothed (the studio's stabiliser, 0..10).
     pub stabilizer: f32,
     /// How strongly the paper's tooth bites into the dab, 0..1.
     pub grain: f32,
+    /// How much its dabs drag the paint under them, 0..1: 0 mixes pigment alone, 1 smears like a
+    /// wet brush. What it drags is softened by `blur`.
+    pub drag: f32,
+    /// How much what a dragging dab picks up is blurred, 0..1.
+    pub blur: f32,
     /// 0 normal, 1 vivid, 2 multiply.
     pub paint_mode: u8,
     /// Whether it takes paint away.
     pub eraser: bool,
+    /// Whether its strokes keep their paint with the layer between strokes, wet, so the strokes
+    /// after meet it (only where it drags: a brush that mixes pigment alone dries as it lays).
+    pub keep_wet: bool,
+    /// How many questions of what lies under a dab it asks: 1 its middle alone, 3 its middle and
+    /// its two sides along the stroke.
+    pub taps: u8,
+    /// Blending, dilution and persistence, each bent by the pen's pressure.
+    pub curves: [Curve; 3],
 }
 
 impl Default for Params {
@@ -60,27 +164,58 @@ impl Default for Params {
             persistence: 0.72,
             stabilizer: 4.0,
             grain: 0.18,
+            drag: 0.0,
+            blur: 0.0,
             paint_mode: 0,
             eraser: false,
+            keep_wet: false,
+            taps: 1,
+            curves: [Curve::IDENTITY, Curve::backwards(0.0), Curve::IDENTITY],
         }
     }
 }
 
 impl Params {
-    /// The brush's data (see [`Params::write`]) as parameters; none if it isn't one. What is out
-    /// of range is taken to its edge.
+    /// The brush's data (see [`Params::write`]) as parameters; none if it isn't one. Version 1's
+    /// brushes read with none of the newer settings, as they always drew. What is out of range is
+    /// taken to its edge.
     pub fn read(bytes: &[u8]) -> Option<Params> {
-        let after = bytes.strip_prefix(MAGIC)?.strip_prefix(&[1][..])?;
-        let mut reals = [0.0_f32; 10];
-        let (words, tail) = after.split_at(40);
-        for (v, word) in reals.iter_mut().zip(words.as_chunks::<4>().0) {
-            *v = f32::from_le_bytes(*word);
+        let after = bytes.strip_prefix(MAGIC)?;
+        let (&version, after) = after.split_first()?;
+        if version > 2 {
+            return None;
+        }
+        let mut reals = [0.0_f32; 12];
+        let (words, tail) = if version == 1 {
+            let (words, tail) = after.split_at(40);
+            (words, tail)
+        } else {
+            let (words, tail) = after.split_at(48);
+            (words, tail)
+        };
+        let mut words = words.iter().copied();
+        for v in &mut reals {
+            let word: [u8; 4] = [words.next()?, words.next()?, words.next()?, words.next()?];
+            *v = f32::from_le_bytes(word);
         }
         if reals.iter().any(|v| !v.is_finite()) {
             return None;
         }
-        let [size, min_size, density, min_density, hardness, blending, dilution, persistence, stabilizer, grain] = reals;
-        let (paint_mode, eraser) = (tail.first().copied().unwrap_or(0), tail.get(1).copied().unwrap_or(0));
+        let [size, min_size, density, min_density, hardness, blending, dilution, persistence, stabilizer, grain, drag, blur] =
+            reals;
+        let mut tail = tail.iter().copied();
+        let paint_mode = tail.next().unwrap_or(0);
+        let eraser = tail.next().unwrap_or(0);
+        let (keep_wet, taps) = if version == 1 {
+            (false, 1)
+        } else {
+            (tail.next().unwrap_or(0) != 0, tail.next().unwrap_or(1).clamp(1, 3))
+        };
+        let curves = if version == 1 {
+            [Curve::IDENTITY, Curve::backwards(0.0), Curve::IDENTITY]
+        } else {
+            [Curve::read(&mut tail), Curve::read(&mut tail), Curve::read(&mut tail)]
+        };
         Some(Params {
             size: size.max(1.0),
             min_size: unit(min_size),
@@ -92,8 +227,13 @@ impl Params {
             persistence: unit(persistence),
             stabilizer: stabilizer.clamp(0.0, 10.0),
             grain: unit(grain),
+            drag: unit(drag),
+            blur: unit(blur),
             paint_mode: paint_mode.min(2),
             eraser: eraser != 0,
+            keep_wet,
+            taps,
+            curves,
         })
     }
 
@@ -101,7 +241,7 @@ impl Params {
     pub fn write(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(MAGIC);
-        bytes.push(1);
+        bytes.push(2);
         for v in [
             self.size,
             self.min_size,
@@ -113,11 +253,18 @@ impl Params {
             self.persistence,
             self.stabilizer,
             self.grain,
+            self.drag,
+            self.blur,
         ] {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
         bytes.push(self.paint_mode);
         bytes.push(u8::from(self.eraser));
+        bytes.push(u8::from(self.keep_wet));
+        bytes.push(self.taps.clamp(1, 3));
+        for curve in &self.curves {
+            curve.write(&mut bytes);
+        }
         bytes
     }
 }
@@ -127,6 +274,19 @@ pub const MAGIC: &[u8; 6] = b"SAIMIX";
 
 fn unit(v: f32) -> f32 {
     v.clamp(0.0, 1.0)
+}
+
+/// Which of a brush's three curves a key names.
+fn curve_at(key: &str) -> Option<usize> {
+    if key.starts_with("blending") {
+        Some(0)
+    } else if key.starts_with("dilution") {
+        Some(1)
+    } else if key.starts_with("persistence") {
+        Some(2)
+    } else {
+        None
+    }
 }
 
 /// The brush's data from a `.saimix` file's section: `key = value` lines. What is missing stays as
@@ -186,17 +346,36 @@ pub fn data_from_text(section: &[(String, String)]) -> Vec<u8> {
     if let Some(v) = value("grain").or_else(|| value("grain_strength")) {
         p.grain = unit(v);
     }
+    if let Some(v) = value("drag") {
+        p.drag = unit(v);
+    }
+    if let Some(v) = value("blur") {
+        p.blur = unit(v);
+    }
     if let Some(v) = word("paint_mode").or_else(|| word("paintmode")) {
         p.paint_mode = v.min(2);
     }
     if let Some(v) = yes("eraser") {
         p.eraser = v;
     }
+    if let Some(v) = yes("keep_wet").or_else(|| yes("keepwet")) {
+        p.keep_wet = v;
+    }
+    if let Some(v) = value("taps") {
+        p.taps = v.clamp(1.0, 3.0) as u8;
+    }
+    for (key, value) in section {
+        if let Some(at) = curve_at(key)
+            && let Some(curve) = Curve::from_text(value)
+        {
+            p.curves[at] = Curve::tidy(curve.points);
+        }
+    }
     p.write()
 }
 
 // ---------------------------------------------------------------------------
-// Linear light
+// Linear light and OKLab
 // ---------------------------------------------------------------------------
 
 /// sRGB 0..1 to linear light, as the studio page's table does.
@@ -231,9 +410,41 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// `a` towards `b` by `t`, each channel.
-fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
-    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+/// Linear light to OKLab (Björn Ottosson's matrices), where a mix of two colours keeps the chroma
+/// both brought: blue and red make a vivid purple, a long mix never drifts grey.
+fn linear_to_oklab(c: [f32; 3]) -> [f32; 3] {
+    let [r, g, b] = c;
+    let l = 0.412_221_47_f32.mul_add(r, 0.536_332_54 * g) + 0.051_445_993 * b;
+    let m = 0.211_903_5_f32.mul_add(r, 0.680_699_5 * g) + 0.107_396_95 * b;
+    let s = 0.088_302_46_f32.mul_add(r, 0.281_718_85 * g) + 0.629_978_7 * b;
+    let (l_, m_, s_) = (l.cbrt(), m.cbrt(), s.cbrt());
+    [
+        0.210_454_26_f32.mul_add(l_, 0.793_617_8 * m_) - 0.004_072_047 * s_,
+        1.977_998_5_f32.mul_add(l_, -2.428_592_2 * m_) + 0.450_593_7 * s_,
+        0.025_904_037_f32.mul_add(l_, 0.782_771_77 * m_) - 0.808_675_77 * s_,
+    ]
+}
+
+/// OKLab to linear light.
+fn oklab_to_linear(c: [f32; 3]) -> [f32; 3] {
+    let [l_, m_, s_] = [
+        c[0] + 0.396_337_78_f32 * c[1] + 0.215_803_76 * c[2],
+        c[0] - 0.105_561_35_f32 * c[1] - 0.063_854_17 * c[2],
+        c[0] - 0.089_484_18_f32 * c[1] - 1.291_485_5 * c[2],
+    ];
+    let (l, m, s) = (l_.powi(3), m_.powi(3), s_.powi(3));
+    [
+        4.076_741_7_f32 * l - 3.307_711_6 * m + 0.230_969_93 * s,
+        -1.268_438_f32 * l + 2.609_757_4 * m - 0.341_319_4 * s,
+        -0.004_196_086_3_f32 * l - 0.703_418_6 * m + 1.707_614_7 * s,
+    ]
+}
+
+/// `a` towards `b` by `t` in OKLab, held to linear light's range.
+fn mix_oklab(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let (a, b) = (linear_to_oklab(a), linear_to_oklab(b));
+    let mixed = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+    oklab_to_linear(mixed).map(|c| c.clamp(0.0, 1.0))
 }
 
 // ---------------------------------------------------------------------------
@@ -319,6 +530,8 @@ pub struct Dab {
     pub lightness: f32,
     pub threshold: f32,
     pub softness: f32,
+    /// Where the dab drags: how much of what it lays is its colour, what is left the paint it
+    /// moved.
     pub paint_share: f32,
     pub radius: f32,
     pub extra: [f32; 3],
@@ -328,9 +541,21 @@ pub struct Dab {
 
 /// Its own colour (the reservoir's), not the stroke's.
 pub const OWN_COLOUR: u32 = 4;
+/// It moves the paint under where the stroke's last lay to where it lies, as a smudge's.
+pub const MOVES_PAINT: u32 = 16;
+/// What it moves laid over what is there, never thinning it, rather than in its place.
+pub const LAID_OVER: u32 = 256;
+/// It picks up where it lies itself rather than where the last lay.
+pub const PICKS_HERE: u32 = 512;
+/// It picks up from elsewhere: as far from where it lies as words 20 and 21 say.
+pub const PICKS_FROM: u32 = 1024;
+/// What it picks up is blurred (word 22, 0..1) before it is laid.
+pub const FILTERS: u32 = 4096;
 /// It lays nothing: its engine is told the colours of the layer under it before the stroke's next
 /// samples.
 pub const TELLS_UNDER: u32 = 16384;
+/// What it moves picked up from the layer as it was before the stroke.
+pub const PICKS_BEFORE: u32 = 8192;
 
 impl Dab {
     pub fn write(&self, out: &mut Vec<u8>) {
@@ -388,6 +613,18 @@ impl Under {
     }
 }
 
+/// A question of what lies under a dab, asked and not yet answered: how many taps it wanted, and
+/// what has been told of them so far, each the premultiplied colour and alpha of a small disc —
+/// with how much of what lies there is the stroke's own paint, so that it can be taken back out
+/// of what is told (the app reads the layer as the stroke has laid it, its own dabs included).
+struct Asking {
+    taps: u8,
+    told: Vec<[f32; 4]>,
+    /// The dab's colour (sRGB, straight) and how much of what lies under where it asked is its
+    /// stroke's own paint, its colour as laid.
+    laid: ([f32; 3], f32),
+}
+
 /// What a stroke of the motor is, from its first sample to its last.
 pub struct Stroke {
     p: Params,
@@ -399,8 +636,9 @@ pub struct Stroke {
     pointer: u8,
     /// The brush's size now (canvas pixels of diameter), as the size slider asks.
     diameter: f32,
-    /// The wet reservoir, in linear light.
-    brush: [f32; 3],
+    /// The wet reservoir, in linear light, mixed in OKLab.
+    // (host tests read it) 
+    pub brush: [f32; 3],
     /// How much paint lay under the dabs it last asked about (0 where none), and whether any
     /// reading has come yet (the first dab's, from the square under where the stroke starts).
     canvas_alpha: f32,
@@ -412,6 +650,18 @@ pub struct Stroke {
     last_raw: [f32; 3],
     distance_carry: f32,
     dab_count: u32,
+    /// How much of what lies under the stroke's dabs is its own paint, where they laid: its
+    /// colour built there, dab over dab.
+    pigment: f32,
+    /// Where the stroke last laid a dab, for the taps that ask its two sides.
+    last_dab: [f32; 2],
+    /// How much of a disc the dab's tip covers on the mean, by the weighing the app reads with:
+    /// what its own paint takes of what a reading under it finds.
+    mask_mean: f32,
+    /// How long the brush's last dab holds what it has picked up, as its pressure bent it.
+    last_holding: f32,
+    /// The questions it has asked and not had answered yet.
+    asking: Vec<Asking>,
     /// What it has laid for the app, and what it still wants told.
     pub out: Vec<Dab>,
 }
@@ -425,6 +675,21 @@ const SPACING: f32 = 0.16;
 
 /// The pressure a tap lays with, before any movement tells how fast the hand went.
 const TAP_PRESSURE: f32 = 0.45;
+
+/// How much of a disc a tip of `hardness` covers on the mean, by the weighing the app reads a
+/// dab's under with (each pixel by 1 − (d / r)²): what its own paint takes of what a reading
+/// under it finds, so that a reading's own part can be taken back out.
+fn mask_mean_of(hardness: f32) -> f32 {
+    let (mut weight, mut covered) = (0.0_f64, 0.0_f64);
+    for i in 0..200 {
+        let r = (i as f64 + 0.5) / 200.0;
+        let w = 1.0 - r * r;
+        let m = 1.0 - smoothstep(hardness * 0.98, 1.0, r as f32) as f64;
+        weight += w;
+        covered += w * m;
+    }
+    if weight > 0.0 { (covered / weight) as f32 } else { 0.0 }
+}
 
 impl Stroke {
     pub fn new(p: Params, colour: [f32; 3], opacity: f32, diameter: f32, tool: u8, pointer: u8, under: Option<Under>) -> Stroke {
@@ -444,19 +709,30 @@ impl Stroke {
             last_raw: [0.0; 3],
             distance_carry: 0.0,
             dab_count: 0,
+            last_dab: [0.0; 2],
+            pigment: 0.0,
+            mask_mean: 0.85,
+            last_holding: 0.72,
+            asking: Vec::new(),
             out: Vec::new(),
         };
+        stroke.mask_mean = mask_mean_of(stroke.p.hardness);
+        stroke.last_holding = stroke.p.persistence;
         // the first dab's pickup: what the canvas holds under where the stroke starts, weighed as
         // the studio page weighs what lies under a dab's footprint
-        if let (false, true) = (p.eraser, p.blending > 0.001)
+        if let (false, true) = (stroke.p.eraser, stroke.p.blending > 0.001)
             && let Some(under) = under
         {
             let radius = (stroke.diameter * 0.5).min(under.side as f32 * 0.5 - 2.0).max(0.5);
             let (cx, cy) = (under.x0 as f32 + under.side as f32 * 0.5, under.y0 as f32 + under.side as f32 * 0.5);
-            if let Some((alpha, colour)) = sample_under(&under, cx, cy, radius, p.hardness) {
+            if let Some((alpha, colour)) = sample_under(&under, cx, cy, radius, stroke.p.hardness) {
                 stroke.canvas_alpha = alpha;
                 stroke.canvas_seen = true;
-                stroke.brush = mix3(fg, colour, p.blending * alpha);
+                stroke.brush = if alpha > 0.0001 {
+                    mix_oklab(fg, colour.map(srgb_to_linear), stroke.p.blending * alpha)
+                } else {
+                    fg
+                };
             }
         }
         stroke
@@ -553,14 +829,21 @@ impl Stroke {
     }
 
     /// A dab at `x`, `y`, laid with `pressure`: its ink taken from the reservoir (what the canvas
-    /// and the foreground colour have made of each other so far), its bite from the paper's tooth,
-    /// and a question of what lies under it for the next.
+    /// and the foreground colour have made of each other so far, in OKLab), its bite from the
+    /// paper's tooth, and its questions of what lies under it for the next.
     fn stamp(&mut self, x: f32, y: f32, pressure: f32) {
         let p = &self.p;
         let radius = self.radius_at(pressure);
         let density = p.min_density + (1.0 - p.min_density) * pressure.powf(1.15);
         let dab_density = (p.density * density).clamp(0.0, 1.0);
         let tip_mask_depth = if p.eraser { 0.5 } else { 0.45 };
+        // what the pressure bends: a light touch blends more and lays less watery, a heavy one
+        // deposits clean
+        let (bending, watery) = (
+            p.blending * p.curves[0].eval(pressure),
+            p.dilution * p.curves[1].eval(pressure),
+        );
+        let holding = p.persistence * p.curves[2].eval(pressure);
 
         let mut dab = Dab { x, y, diameter: radius * 2.0, opacity: self.opacity, ratio: 1.0, ..Dab::default() };
 
@@ -570,16 +853,17 @@ impl Stroke {
             dab.strength = p.grain * (1.0 - dab_density * tip_mask_depth);
             self.out.push(dab);
             self.dab_count += 1;
+            self.last_dab = [x, y];
             return;
         }
 
         // how watery the paint lays: the studio page's deposit, thinned by the dilution and held
         // back over empty canvas by how much the bristles pick up
-        let mut deposit = dab_density * (1.0 - p.dilution * 0.82);
-        let taper = (1.0 - p.blending) + p.blending * self.canvas_alpha;
+        let mut deposit = dab_density * (1.0 - watery * 0.82);
+        let taper = (1.0 - bending) + bending * self.canvas_alpha;
         deposit *= taper;
-        if p.blending > 0.5 && self.canvas_alpha > 0.05 {
-            deposit = deposit.max(dab_density * 0.14 * p.blending * self.canvas_alpha);
+        if bending > 0.5 && self.canvas_alpha > 0.05 {
+            deposit = deposit.max(dab_density * 0.14 * bending * self.canvas_alpha);
         }
 
         // the colour it lays: the reservoir, in the studio page's vivid lightness-kept chroma
@@ -592,36 +876,145 @@ impl Stroke {
         }
 
         dab.flow = deposit.clamp(0.0, 1.0);
-        dab.flags = OWN_COLOUR;
         dab.colour = mix;
         dab.strength = p.grain * (1.0 - dab_density * tip_mask_depth);
-        self.out.push(dab);
+        self.last_holding = holding;
 
-        // what lies under where it landed, for the reservoir before the next dabs
-        if p.blending > 0.001 {
+        let dragging = p.drag > 0.001 && self.tool != 1;
+        if dragging {
+            // a wet brush: what it lays is the paint it carries as much as its own colour, laid
+            // over what is there, softened where the blur says. What it carries is the canvas as
+            // the stroke found it, a little way back along the path — the paint the brush picked
+            // up as it came — so what it drags travels with it and trails out of the paint it
+            // crossed, and what it lays mixes its own colour in by how much it drags.
+            dab.flow = 1.0;
+            let drag = p.drag * p.curves[0].eval(pressure);
+            dab.flags = OWN_COLOUR | MOVES_PAINT | PICKS_FROM | PICKS_BEFORE | LAID_OVER;
+            let back = radius * (1.0 + p.drag);
+            let (dx, dy) = match self.points.len() {
+                0..=1 => (0.0_f32, 0.0_f32),
+                _ => {
+                    let (px, py) = (x - self.last_dab[0], y - self.last_dab[1]);
+                    let d = (px * px + py * py).sqrt();
+                    if d > 0.01 { (px / d, py / d) } else { (0.0, 0.0) }
+                }
+            };
+            dab.extra[0] = -dx * back;
+            dab.extra[1] = -dy * back;
+            dab.paint_share = (1.0 - drag).clamp(0.0, 1.0);
+            if p.blur > 0.001 {
+                dab.flags |= FILTERS;
+                dab.extra[2] = p.blur;
+            }
+        } else {
+            dab.flags = OWN_COLOUR;
+        }
+        self.out.push(dab);
+        self.last_dab = [x, y];
+
+        // what lies under where it landed, for the reservoir before the next dabs: its middle, and
+        // where the brush asks, its two sides along the stroke, so a stroke crossing a colour's
+        // edge carries the gradient it finds
+        if bending > 0.001 {
+            let taps = if p.taps >= 3 { 3 } else { 1 };
+            // how much of what lies where it asked is its own paint: what its own colour has
+            // built there, this dab's share of what it lays over what the dabs before it left
+            let share = if dragging { dab.paint_share } else { 1.0 };
+            let laid_own = if dragging { share } else { deposit.clamp(0.0, 1.0) };
+            self.pigment = 1.0 - (1.0 - self.pigment) * (1.0 - laid_own);
+            self.asking.push(Asking { taps: taps as u8, told: Vec::new(), laid: (mix, self.pigment) });
             self.out.push(Dab { x, y, diameter: radius * 2.0, flags: TELLS_UNDER, kind: 0, ..Dab::default() });
+            if taps == 3 {
+                let (dx, dy) = match self.points.len() {
+                    0..=1 => (0.0, 0.0),
+                    _ => {
+                        let (px, py) = (x - self.last_dab[0], y - self.last_dab[1]);
+                        let d = (px * px + py * py).sqrt();
+                        if d > 0.01 {
+                            (px / d, py / d)
+                        } else {
+                            (0.0, 0.0)
+                        }
+                    }
+                };
+                for side in [-1.0_f32, 1.0] {
+                    self.out.push(Dab {
+                        x: x + dx * radius * 0.45 * side,
+                        y: y + dy * radius * 0.45 * side,
+                        diameter: radius * 0.9,
+                        flags: TELLS_UNDER,
+                        kind: 0,
+                        ..Dab::default()
+                    });
+                }
+            }
         }
         self.dab_count += 1;
     }
 
-    /// The colours under the dabs it asked about (premultiplied, in order): the reservoir picks
-    /// up from the canvas, and holds what it has as long as the brush's persistence says.
+    /// The colours under the dabs it asked about (premultiplied, in order): each dab's answers
+    /// make one reading, the readings weighed to a mean of what lies under the whole dab — the
+    /// dab's own paint taken back out first, for the app reads the layer as the stroke has laid
+    /// it, its own dabs included, where SAI's brush reads the canvas before its dab. The
+    /// reservoir then picks up from the canvas and holds what it has as long as the brush's
+    /// persistence says, mixed in OKLab.
     pub fn told(&mut self, told: &[[f32; 4]]) {
-        let (blending, persistence) = (self.p.blending, self.p.persistence);
+        let bending = self.p.blending;
         let fg = self.colour.map(srgb_to_linear);
         for c in told {
-            let a = c[3].clamp(0.0, 1.0);
-            let canvas = if a > 0.0001 {
-                [srgb_to_linear(c[0] / a), srgb_to_linear(c[1] / a), srgb_to_linear(c[2] / a)]
+            let Some(asking) = self.asking.first_mut() else { break };
+            asking.told.push(*c);
+            if (asking.told.len() as u8) < asking.taps {
+                continue;
+            }
+            let Asking { taps: _, told: taps, laid } = self.asking.remove(0);
+            // what the dab's stroke laid, as far as its tip's grey reaches across the disc it asks
+            // about (the disc's own weighing finds the tip's mean, a little under whole)
+            let (own_colour, pigment) = laid;
+            let a_own = (self.mask_mean * pigment).clamp(0.0, 0.985);
+            // the dab's whole reading: its taps to a mean, the colour by how much paint each
+            // found, each tap its canvas with the dab's own paint taken back out
+            let (mut weight, mut alpha_weight, mut colour) = (0.0_f64, 0.0_f64, [0.0_f64; 3]);
+            for (i, t) in taps.iter().enumerate() {
+                let tap_weight = if i == 0 { 1.0 } else { 0.5 };
+                let a = t[3].clamp(0.0, 1.0);
+                // the canvas before the dab laid over it: what is told less what the dab laid,
+                // for what is laid was its colour at its alpha over that
+                let (rgb, a) = if a_own > 0.0005 {
+                    let unmix = |read: f32, own: f32| ((read - own * a_own) / (1.0 - a_own)).clamp(0.0, 1.0);
+                    (
+                        [unmix(t[0], own_colour[0]), unmix(t[1], own_colour[1]), unmix(t[2], own_colour[2])],
+                        ((a - a_own) / (1.0 - a_own)).clamp(0.0, 1.0),
+                    )
+                } else {
+                    ([t[0], t[1], t[2]], a)
+                };
+                let a = f64::from(a);
+                weight += tap_weight;
+                alpha_weight += tap_weight * a;
+                if a > 0.0001 {
+                    let lin = [
+                        srgb_to_linear(rgb[0] / a as f32),
+                        srgb_to_linear(rgb[1] / a as f32),
+                        srgb_to_linear(rgb[2] / a as f32),
+                    ];
+                    for (s, v) in colour.iter_mut().zip(lin) {
+                        *s += tap_weight * a * f64::from(v);
+                    }
+                }
+            }
+            let alpha = if weight > 0.0 { (alpha_weight / weight) as f32 } else { 0.0 };
+            let canvas: [f32; 3] = if alpha_weight > 0.0001 {
+                colour.map(|c| (c / alpha_weight) as f32)
             } else {
                 fg
             };
-            // pick up from the canvas under the bristles
-            let pickup = blending * a;
-            let picked = mix3(self.brush, canvas, pickup);
-            // and hold it only as long as the brush's persistence says
-            self.brush = mix3(fg, picked, persistence);
-            self.canvas_alpha = a;
+            // pick up from the canvas under the bristles, mixed in OKLab
+            let picked = mix_oklab(self.brush, canvas, bending * alpha);
+            // and hold it only as long as the brush's persistence says, as the last dab's
+            // pressure bent it
+            self.brush = mix_oklab(fg, picked, self.last_holding);
+            self.canvas_alpha = alpha;
             self.canvas_seen = true;
         }
     }
@@ -686,8 +1079,9 @@ fn sample_under(under: &Under, cx: f32, cy: f32, radius: f32, hardness: f32) -> 
 
 /// How a brush of the motor looks: its tip (the hardness profile), how its dabs build up (each
 /// over the last, as the studio page's dabs do), its blend mode, whether it erases, the paper's
-/// tooth as the texture its dabs read where they land, and how big a square of its layer's
-/// colours under where it starts it wants.
+/// tooth as the texture its dabs read where they land, whether its dabs move paint and what the
+/// strokes of one that does keep with their layer between strokes, and how big a square of its
+/// layer's colours under where it starts it wants.
 pub fn look(p: &Params) -> Vec<u8> {
     let mut look = Record::new();
     let mut tip = Record::new();
@@ -708,6 +1102,15 @@ pub fn look(p: &Params) -> Vec<u8> {
         // the tooth, softly: the strength takes the texture away, not the paint
         texture.word(1, TEXTURE_SIDE).word(2, TEXTURE_SIDE).field(3, &grain).real(4, 1.0).word(5, 48);
         look.field(5, &texture.bytes());
+    }
+    let dragging = p.drag > 0.001 && !p.eraser;
+    if dragging {
+        // its dabs move paint: a wet brush's smear
+        look.byte(9, 1);
+        if p.keep_wet {
+            // the paint its strokes lay stays with the layer, wet, for the strokes after
+            look.byte(12, 1);
+        }
     }
     if !p.eraser && p.blending > 0.001 {
         // the colours under where the stroke starts, for its first dab's pickup
