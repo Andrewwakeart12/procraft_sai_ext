@@ -3163,6 +3163,12 @@ pub(crate) mod tests {
         Some(&[("0.0", "1.0"), ("1.0", "0.0")])
     }
 
+    /// A brush's level curve: the blending and the persistence are level, as SAI's are — a brush
+    /// mixes in the canvas whatever the pen says, and holds what it has.
+    fn sai_flat_curve() -> Option<&'static [(&'static str, &'static str)]> {
+        Some(&[("0.0", "1.0"), ("1.0", "1.0")])
+    }
+
     /// The blending in a brush of the SAI wet mix motor's data (see
     /// plugins/sai-wet-mix/src/motor.rs: the magic and version, then the reals, the sixth of
     /// which is the blending), for the tests here to see what a studio touch wrote.
@@ -3191,41 +3197,44 @@ pub(crate) mod tests {
         };
         let none: Option<&[(&str, &str)]> = None;
         let wet = sai_wet_curve();
+        let flat = sai_flat_curve();
         vec![
             brush(
                 "Pencil",
                 8.0,
-                sai_data(8.0, 0.25, 0.92, 0.20, 0.82, 0.12, 0.05, 0.20, 3.0, 0.42, 0, false, 0.0, 0.0, false, 1, true, [none, wet, none]),
+                sai_data(8.0, 0.25, 0.92, 0.20, 0.82, 0.12, 0.05, 0.20, 3.0, 0.42, 0, false, 0.0, 0.0, false, 1, true, [flat, wet, flat]),
             ),
+            // the studio page's all-rounder, as SAI's Brush is set: blending half, no dilution
+            // (full ink), persistence half, and the blur a third
             brush(
                 "Brush",
                 34.0,
-                sai_data(34.0, 0.15, 0.78, 0.10, 0.45, 0.65, 0.35, 0.72, 4.0, 0.18, 0, false, 0.25, 0.05, true, 3, true, [none, wet, none]),
+                sai_data(34.0, 0.15, 0.78, 0.10, 0.45, 0.50, 0.0, 0.50, 4.0, 0.18, 0, false, 0.25, 0.30, true, 3, false, [flat, none, flat]),
             ),
             brush(
                 "Watercolour",
                 46.0,
-                sai_data(46.0, 0.20, 0.52, 0.05, 0.25, 0.82, 0.68, 0.85, 5.0, 0.28, 0, false, 0.40, 0.12, true, 3, true, [none, wet, none]),
+                sai_data(46.0, 0.20, 0.52, 0.05, 0.25, 0.82, 0.68, 0.85, 5.0, 0.28, 0, false, 0.40, 0.12, true, 3, true, [flat, wet, flat]),
             ),
             brush(
                 "Acrylic",
                 38.0,
-                sai_data(38.0, 0.30, 0.95, 0.35, 0.75, 0.42, 0.12, 0.55, 3.0, 0.24, 1, false, 0.08, 0.0, true, 1, true, [none, none, none]),
+                sai_data(38.0, 0.30, 0.95, 0.35, 0.75, 0.42, 0.12, 0.55, 3.0, 0.24, 1, false, 0.08, 0.0, true, 1, true, [flat, none, flat]),
             ),
             brush(
                 "Blender",
                 48.0,
-                sai_data(48.0, 0.25, 0.45, 0.10, 0.12, 0.98, 0.94, 0.94, 6.0, 0.06, 0, false, 0.85, 0.30, true, 3, true, [none, wet, none]),
+                sai_data(48.0, 0.25, 0.45, 0.10, 0.12, 0.98, 0.94, 0.94, 6.0, 0.06, 0, false, 0.85, 0.30, true, 3, true, [flat, wet, flat]),
             ),
             brush(
                 "Water",
                 50.0,
-                sai_data(50.0, 0.20, 0.35, 0.05, 0.12, 0.90, 0.85, 0.90, 5.0, 0.10, 0, false, 0.90, 0.45, true, 3, true, [none, wet, none]),
+                sai_data(50.0, 0.20, 0.35, 0.05, 0.12, 0.90, 0.85, 0.90, 5.0, 0.10, 0, false, 0.90, 0.45, true, 3, true, [flat, wet, flat]),
             ),
             brush(
                 "Gradient",
                 40.0,
-                sai_data(40.0, 0.25, 0.70, 0.10, 0.30, 0.55, 0.50, 0.97, 5.0, 0.08, 0, false, 0.15, 0.08, true, 3, true, [none, wet, none]),
+                sai_data(40.0, 0.25, 0.70, 0.10, 0.30, 0.55, 0.50, 0.97, 5.0, 0.08, 0, false, 0.15, 0.08, true, 3, true, [flat, wet, flat]),
             ),
             brush(
                 "Eraser",

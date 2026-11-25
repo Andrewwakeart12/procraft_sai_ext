@@ -36,9 +36,9 @@
 
 use serde::Deserialize;
 
-/// The most rows a panel may have, the most choices one row may give (colours too), and the most
-/// presses a row of keys shows.
-const MOST_ROWS: usize = 16;
+/// The most rows a panel may have (the apps scroll a panel's list, so a studio of sections fits),
+/// the most choices one row may give (colours too), and the most presses a row of keys shows.
+const MOST_ROWS: usize = 40;
 const MOST_OPTIONS: usize = 8;
 const MOST_KEYS: usize = 8;
 /// The most rows a ring has, and the most colours or brushes on each of them.

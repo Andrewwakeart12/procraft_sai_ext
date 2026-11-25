@@ -879,8 +879,20 @@ private fun PluginStudioRows(vm: CanvasViewModel) {
     Spacer(Modifier.height(10.dp))
     panel.rows.forEachIndexed { i, row ->
         when (row) {
-            // a note of what the page's settings do, as the plugin wrote it
-            is PanelRow.Text -> Text(row.text, color = StudioDim, fontSize = 15.sp, modifier = Modifier.padding(start = 8.dp, top = 7.dp, bottom = 7.dp))
+            // a section's name, or a note of what the settings do, as the plugin wrote it
+            is PanelRow.Text -> if (row.text.startsWith("SAI ")) {
+                Text(
+                    row.text,
+                    color = StudioHeader,
+                    fontSize = 21.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.padding(start = 8.dp, top = 21.dp, bottom = 3.dp),
+                )
+            } else {
+                Text(row.text, color = StudioDim, fontSize = 15.sp, modifier = Modifier.padding(start = 8.dp, top = 7.dp, bottom = 7.dp))
+            }
             is PanelRow.Slider -> {
                 val span = (row.most - row.least).coerceAtLeast(0.001f)
                 val whole = row.step >= 1f && row.step % 1f == 0f

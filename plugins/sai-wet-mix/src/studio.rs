@@ -40,8 +40,6 @@ fn close() {
 enum Does {
     /// The row shows and changes nothing.
     Nothing,
-    /// The page the panel shows.
-    Page,
     /// One of the brush's settings, by its place in the studio's list.
     Set(Field),
     /// The brush as it was when the studio opened.
@@ -78,7 +76,6 @@ pub struct Studio {
     brush: Option<Params>,
     original: Option<Vec<u8>>,
     rows: Vec<Does>,
-    page: usize,
 }
 
 fn quoted(text: &str) -> String {
@@ -140,31 +137,22 @@ impl Studio {
         self.show();
     }
 
-    /// The studio's panel, as the brush now is: a page at a time, the pages its settings make.
+    /// The studio's panel, as the brush now is: four sections of its own, SAI Ink, SAI Wet, SAI
+    /// Path and SAI Colour, all shown at once (the apps scroll a panel's list).
     fn show(&mut self) {
         let Some(p) = self.brush.clone() else { return };
         let mut rows = Vec::new();
         self.rows.clear();
 
-        let text = |rows: &mut Vec<String>, self_rows: &mut Vec<Does>, text: &str| {
+        let section = |rows: &mut Vec<String>, self_rows: &mut Vec<Does>, text: &str| {
             self_rows.push(Does::Nothing);
             rows.push(format!(r#"{{ "type": "text", "text": {} }}"#, quoted(text)));
         };
+        let text = section;
         let push = |rows: &mut Vec<String>, self_rows: &mut Vec<Does>, row: String, does: Does| {
             self_rows.push(does);
             rows.push(row);
         };
-
-        // the pages, a choice a row: what each shows is kept under 16 rows
-        push(
-            &mut rows,
-            &mut self.rows,
-            format!(
-                r#"{{ "type": "choice", "label": "Page", "options": ["Ink", "Wet", "Path", "Colour"], "chosen": {} }}"#,
-                self.page.min(3)
-            ),
-            Does::Page,
-        );
 
         let percent = |rows: &mut Vec<String>, self_rows: &mut Vec<Does>, field: Field, label: &str, value: f32| {
             push(
@@ -201,103 +189,100 @@ impl Studio {
             );
         };
 
-        match self.page.min(2) {
-            // the ink: what a dab lays and how its edge stands
-            0 => {
-                text(&mut rows, &mut self.rows, "What a dab lays, and its edge.");
-                percent(&mut rows, &mut self.rows, Field::MinSize, "Min size", p.min_size);
+        // SAI Ink: what a dab lays and how its edge stands
+        section(&mut rows, &mut self.rows, "SAI Ink — what a dab lays, and its edge.");
+        {
+            percent(&mut rows, &mut self.rows, Field::MinSize, "Min size", p.min_size);
                 percent(&mut rows, &mut self.rows, Field::Density, "Density", p.density);
-                percent(&mut rows, &mut self.rows, Field::Opacity, "Opacity", p.opacity);
-                percent(&mut rows, &mut self.rows, Field::MinDensity, "Min density", p.min_density);
-                percent(&mut rows, &mut self.rows, Field::Hardness, "Hardness", p.hardness);
-                percent(&mut rows, &mut self.rows, Field::Grain, "Grain", p.grain);
-                push(
-                    &mut rows,
-                    &mut self.rows,
-                    format!(
-                        r#"{{ "type": "choice", "label": "Paint mode", "options": ["Normal", "Vivid", "Multiply"], "chosen": {} }}"#,
-                        p.paint_mode.min(2)
-                    ),
-                    Does::Set(Field::PaintMode),
-                );
-                choice(&mut rows, &mut self.rows, Field::Eraser, "Eraser", ["Paints", "Takes away"], usize::from(p.eraser));
-                reset(&mut rows, &mut self.rows);
-            }
-            // the wet: the mixing of the canvas and the drag
-            1 => {
-                text(&mut rows, &mut self.rows, "The wet: how the canvas mixes in, how long the brush holds it, how it drags.");
-                percent(&mut rows, &mut self.rows, Field::Blending, "Blending", p.blending);
-                percent(&mut rows, &mut self.rows, Field::Dilution, "Dilution", p.dilution);
-                percent(&mut rows, &mut self.rows, Field::Persistence, "Persistence", p.persistence);
-                percent(&mut rows, &mut self.rows, Field::Drag, "Drag", p.drag);
-                percent(&mut rows, &mut self.rows, Field::Blur, "Blur", p.blur);
-                choice(
-                    &mut rows,
-                    &mut self.rows,
-                    Field::KeepWet,
-                    "Wet between strokes",
-                    ["Dries", "Stays wet"],
-                    usize::from(p.keep_wet),
-                );
-                reset(&mut rows, &mut self.rows);
-            }
-            // the colour's corrections: how the mixes lean away from grey, and how they keep
-            // the brush's lightness
-            3 => {
-                text(
-                    &mut rows,
-                    &mut self.rows,
-                    "How the mixes are corrected: their chroma away from grey, their lightness towards the brush's own.",
-                );
-                push(
-                    &mut rows,
-                    &mut self.rows,
-                    format!(
-                        r#"{{ "type": "slider", "label": "Saturation", "least": 0, "most": 200, "step": 5, "value": {}, "unit": " %" }}"#,
-                        number(p.saturation * 100.0)
-                    ),
-                    Does::Set(Field::Saturation),
-                );
-                percent(&mut rows, &mut self.rows, Field::Lightness, "Lightness", p.lightness);
-                reset(&mut rows, &mut self.rows);
-            }
-            // the path and the dab's questions
-            _ => {
-                text(&mut rows, &mut self.rows, "The path, and what a dab asks of the canvas under it.");
-                text(
-                    &mut rows,
-                    &mut self.rows,
-                    "The dab's tip: pick a picture for Tip picture on the plugin's card, and the dabs paint with it.",
-                );
-                push(
-                    &mut rows,
-                    &mut self.rows,
-                    format!(
-                        r#"{{ "type": "slider", "label": "Stabiliser", "least": 0, "most": 10, "step": 1, "value": {}, "unit": "" }}"#,
-                        number(p.stabilizer)
-                    ),
-                    Does::Set(Field::Stabilizer),
-                );
-                choice(
-                    &mut rows,
-                    &mut self.rows,
-                    Field::Taps,
-                    "A dab asks",
-                    ["Its middle", "Its middle and sides"],
-                    usize::from(p.taps >= 3),
-                );
-                choice(
-                    &mut rows,
-                    &mut self.rows,
-                    Field::Capped,
-                    "How the stroke builds",
-                    ["Each dab over the last", "Capped at the dab's ink"],
-                    usize::from(p.capped),
-                );
-                reset(&mut rows, &mut self.rows);
-            }
+            percent(&mut rows, &mut self.rows, Field::Opacity, "Opacity", p.opacity);
+            percent(&mut rows, &mut self.rows, Field::MinDensity, "Min density", p.min_density);
+            percent(&mut rows, &mut self.rows, Field::Hardness, "Hardness", p.hardness);
+            percent(&mut rows, &mut self.rows, Field::Grain, "Grain", p.grain);
+            push(
+                &mut rows,
+                &mut self.rows,
+                format!(
+                    r#"{{ "type": "choice", "label": "Paint mode", "options": ["Normal", "Vivid", "Multiply"], "chosen": {} }}"#,
+                    p.paint_mode.min(2)
+                ),
+                Does::Set(Field::PaintMode),
+            );
+            choice(&mut rows, &mut self.rows, Field::Eraser, "Eraser", ["Paints", "Takes away"], usize::from(p.eraser));
         }
 
+        // SAI Wet: the mixing of the canvas, the drag, the wet between strokes
+        section(&mut rows, &mut self.rows, "SAI Wet — how the canvas mixes in, how long the brush holds it, how it drags.");
+        {
+            percent(&mut rows, &mut self.rows, Field::Blending, "Blending", p.blending);
+            percent(&mut rows, &mut self.rows, Field::Dilution, "Dilution", p.dilution);
+            percent(&mut rows, &mut self.rows, Field::Persistence, "Persistence", p.persistence);
+            percent(&mut rows, &mut self.rows, Field::Drag, "Drag", p.drag);
+            percent(&mut rows, &mut self.rows, Field::Blur, "Blur", p.blur);
+            choice(
+                &mut rows,
+                &mut self.rows,
+                Field::KeepWet,
+                "Wet between strokes",
+                ["Dries", "Stays wet"],
+                usize::from(p.keep_wet),
+            );
+        }
+
+        // SAI Path: the stroke's path, and the dab's questions
+        section(&mut rows, &mut self.rows, "SAI Path — the stroke's path, and what a dab asks of the canvas under it.");
+        {
+            push(
+                &mut rows,
+                &mut self.rows,
+                format!(
+                    r#"{{ "type": "slider", "label": "Stabiliser", "least": 0, "most": 10, "step": 1, "value": {}, "unit": "" }}"#,
+                    number(p.stabilizer)
+                ),
+                Does::Set(Field::Stabilizer),
+            );
+            choice(
+                &mut rows,
+                &mut self.rows,
+                Field::Taps,
+                "A dab asks",
+                ["Its middle", "Its middle and sides"],
+                usize::from(p.taps >= 3),
+            );
+            choice(
+                &mut rows,
+                &mut self.rows,
+                Field::Capped,
+                "How the stroke builds",
+                ["Each dab over the last", "Capped at the dab's ink"],
+                usize::from(p.capped),
+            );
+            text(
+                &mut rows,
+                &mut self.rows,
+                "The dab's tip: pick a picture for Tip picture on the plugin's card, and the dabs paint with it.",
+            );
+        }
+
+        // SAI Colour: how the mixes are corrected
+        section(
+            &mut rows,
+            &mut self.rows,
+            "SAI Colour — how the mixes are corrected: their chroma away from grey, their lightness towards the brush's own.",
+        );
+        {
+            push(
+                &mut rows,
+                &mut self.rows,
+                format!(
+                    r#"{{ "type": "slider", "label": "Saturation", "least": 0, "most": 200, "step": 5, "value": {}, "unit": " %" }}"#,
+                    number(p.saturation * 100.0)
+                ),
+                Does::Set(Field::Saturation),
+            );
+            percent(&mut rows, &mut self.rows, Field::Lightness, "Lightness", p.lightness);
+        }
+
+        reset(&mut rows, &mut self.rows);
         self.show_rows(&rows);
     }
 
@@ -320,7 +305,6 @@ impl Studio {
         apply_tip(pending);
         let Some(does) = self.rows.get(row).cloned() else { return };
         match does {
-            Does::Page => self.page = (value.max(0.0) as usize).min(3),
             Does::Nothing => {}
             Does::Reset => {
                 if let Some(original) = self.original.clone() {

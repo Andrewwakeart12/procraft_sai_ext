@@ -39,7 +39,9 @@ impl Curve {
     }
 
     /// A curve that leans backwards: full at a light pen, falling to `end` at a heavy one (a wet
-    /// brush's dilution does this: a light touch washes, a heavy one lays).
+    /// brush's dilution does this: a light touch washes, a heavy one lays). The blending keeps
+    /// level, as SAI's does: a brush mixes in the canvas whatever the pen says, and the hand's
+    /// lighter or heavier touch works through the dilution and the drag instead.
     pub fn backwards(end: f32) -> Curve {
         Curve { points: vec![(0.0, 1.0), (1.0, end.clamp(0.0, 1.0))] }
     }
@@ -193,7 +195,7 @@ impl Default for Params {
             saturation: 1.2,
             lightness: 0.0,
             tip: None,
-            curves: [Curve::backwards(0.0), Curve::backwards(0.0), Curve::flat()],
+            curves: [Curve::flat(), Curve::backwards(0.0), Curve::flat()],
         }
     }
 }
@@ -252,7 +254,7 @@ impl Params {
             _ => (next_byte() != 0, next_byte().clamp(1, 3), next_byte() != 0),
         };
         let curves = match version {
-            1 => [Curve::backwards(0.0), Curve::backwards(0.0), Curve::flat()],
+            1 => [Curve::flat(), Curve::backwards(0.0), Curve::flat()],
             _ => [Curve::read(&mut tail), Curve::read(&mut tail), Curve::read(&mut tail)],
         };
         let tip = if version < 4 {

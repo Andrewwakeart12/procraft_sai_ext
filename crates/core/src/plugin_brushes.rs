@@ -2370,7 +2370,7 @@ mod tests {
         // first, then the wet ones, which drag too; the band repainted for each.
         for (index, name, red_at_least, blue_at_least) in [
             (0usize, "Pencil", 10, 200),
-            (1, "Brush", 100, 60),
+            (1, "Brush", 70, 60),
             (2, "Watercolour", 100, 30),
             (4, "Blender", 150, 0),
             (5, "Water", 150, 0),
@@ -2570,14 +2570,7 @@ mod tests {
         assert!(plugins.run_action(studio, Arc::clone(&s)));
         let panel = plugins.panel().expect("the studio's panel");
         assert_eq!(panel.title, "SAI wet mix brush studio", "{panel:?}");
-        // to the Wet page, where Blending is
-        let page = panel
-            .rows
-            .iter()
-            .position(|r| matches!(r, crate::PanelRow::Choice { label, .. } if label == "Page"))
-            .expect("a page row");
-        assert!(plugins.panel_touched(page as u32, 1.0, Arc::clone(&s)));
-        let panel = plugins.panel().expect("the studio's panel, the Wet page now");
+        // Blending is on the one panel now, in SAI Wet
         let row = panel
             .rows
             .iter()
@@ -2866,74 +2859,77 @@ mod tests {
             }
             read
         };
-        let was = draw(&s);
-
         let studio = s.brush_studio_action().expect("its plugin's studio");
         assert!(plugins.run_action(studio, Arc::clone(&s)));
-        let page = |plugins: &crate::Plugins, at: usize, which: f32| {
-            assert!(plugins.panel_touched(at as u32, which, Arc::clone(&s)), "the page turned");
-            plugins.panel().expect("the studio's panel")
-        };
+        let panel = plugins.panel().expect("the studio's panel");
+        assert!(panel.rows.len() > 20, "the one panel holds every SAI section: {}", panel.rows.len());
+        assert!(
+            panel.rows.iter().any(|r| matches!(r, crate::PanelRow::Text { text } if text.starts_with("SAI Colour"))),
+            "the SAI Colour section is on the panel: {:?}",
+            panel.rows.iter().filter_map(|r| match r {
+                crate::PanelRow::Text { text } => Some(text.clone()),
+                _ => None,
+            }).collect::<Vec<_>>(),
+        );
 
         let mut failures: Vec<String> = Vec::new();
-        let pages = ["Ink", "Wet", "Path", "Colour"];
-        for page_at in 0..4 {
-            let panel = page(&plugins, 0, page_at as f32);
-            for (row_at, row) in panel.rows.iter().enumerate() {
-                let (label, kind) = match row {
-                    crate::PanelRow::Slider { label, value, .. } => (label.clone(), format!("slider {value}")),
-                    crate::PanelRow::Switch { label, on } => (label.clone(), format!("switch {on}")),
-                    crate::PanelRow::Choice { label, chosen, .. } => (label.clone(), format!("choice {chosen}")),
-                    _ => continue,
-                };
-                // the page turn and the reset change no stroke: skip them
-                if label == "Page" || label == "Back to the brush as it was" {
-                    continue;
-                }
-                // the build's cap is about paint building up past the dab's ink; a brush that
-                // drags lays at its deposit, never past the ink, so the cap has nothing to bite
-                // on (it bites on the set's pens, see sai_capped_change_reaches_a_stroke)
-                if label == "How the stroke builds" {
-                    continue;
-                }
-                // the touch: a slider to its other end, a switch flipped, a choice's other pick
-                let (value, back) = match row {
-                    crate::PanelRow::Slider { least, most, value, .. } => {
-                        (most - (value - least) + least, *value)
-                    }
-                    crate::PanelRow::Switch { on, .. } => (f32::from(!*on), f32::from(*on)),
-                    crate::PanelRow::Choice { chosen, options, .. } => {
-                        (((*chosen + 1) % options.len() as u32) as f32, *chosen as f32)
-                    }
-                    _ => continue,
-                };
-                let was = draw(&s);
-                if !plugins.panel_touched(row_at as u32, value, Arc::clone(&s)) {
-                    failures.push(format!("{page_at}/{label}: the touch refused"));
-                    continue;
-                }
-                // the look of the changed brush, made before the stroke is drawn
-                s.wait_for_look();
-                let now = draw(&s);
-                if now == was {
-                    let page_name = pages[page_at as usize];
-                    eprintln!("SAME {page_name}/{label}: was {was:?} now {now:?}");
-                    failures.push(format!("{page_name}/{label} ({kind}): the stroke is the same"));
-                }
-                // the setting back, so the next row reads at the brush as it was
-                let _ = plugins.panel_touched(row_at as u32, back, Arc::clone(&s));
-                s.wait_for_look();
+        for (row_at, row) in panel.rows.iter().enumerate() {
+            let (label, kind) = match row {
+                crate::PanelRow::Slider { label, value, .. } => (label.clone(), format!("slider {value}")),
+                crate::PanelRow::Switch { label, on } => (label.clone(), format!("switch {on}")),
+                crate::PanelRow::Choice { label, chosen, .. } => (label.clone(), format!("choice {chosen}")),
+                _ => continue,
+            };
+            // the reset changes no stroke: skip it
+            if label == "Back to the brush as it was" {
+                continue;
             }
+            // the build's cap is about paint building up past the dab's ink; a brush that
+            // drags lays at its deposit, never past the ink, so the cap has nothing to bite
+            // on (it bites on the set's pens, see sai_capped_change_reaches_a_stroke)
+            if label == "How the stroke builds" {
+                continue;
+            }
+            // the touch: a slider to its other end, a switch flipped, a choice's other pick
+            let (value, back) = match row {
+                crate::PanelRow::Slider { least, most, value, .. } => {
+                    let flipped = most - (value - least) + least;
+                    let flipped = if flipped == *value {
+                        if *value <= (*least + *most) / 2.0 { *most } else { *least }
+                    } else {
+                        flipped
+                    };
+                    (flipped, *value)
+                }
+                crate::PanelRow::Switch { on, .. } => (f32::from(!*on), f32::from(*on)),
+                crate::PanelRow::Choice { chosen, options, .. } => {
+                    (((*chosen + 1) % options.len() as u32) as f32, *chosen as f32)
+                }
+                _ => continue,
+            };
+            let was = draw(&s);
+            if !plugins.panel_touched(row_at as u32, value, Arc::clone(&s)) {
+                failures.push(format!("{label}: the touch refused"));
+                continue;
+            }
+            // the look of the changed brush, made before the stroke is drawn
+            s.wait_for_look();
+            let now = draw(&s);
+            if now == was {
+                eprintln!("SAME {label}: was {was:?} now {now:?}");
+                failures.push(format!("{label} ({kind}): the stroke is the same"));
+            }
+            // the setting back, so the next row reads at the brush as it was
+            let _ = plugins.panel_touched(row_at as u32, back, Arc::clone(&s));
+            s.wait_for_look();
         }
         for f in &failures {
             eprintln!("FAILED ROW: {f}");
         }
         assert!(failures.is_empty(), "{} rows didn't change the stroke", failures.len());
-        let _ = was;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// An airbrush's engine is handed the pen again while it holds still, and lays its dabs as
     /// An airbrush's engine is handed the pen again while it holds still, and lays its dabs as
     /// the time passes.
     #[test]
