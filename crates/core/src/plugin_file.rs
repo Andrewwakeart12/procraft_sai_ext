@@ -3157,12 +3157,6 @@ pub(crate) mod tests {
         bytes
     }
 
-    /// A wet brush's dilution, SAI's way: full at a light pen, gone at a heavy one, so a light
-    /// touch washes and blends and a heavy one lays.
-    fn sai_wet_curve() -> Option<&'static [(&'static str, &'static str)]> {
-        Some(&[("0.0", "1.0"), ("1.0", "0.0")])
-    }
-
     /// A brush's level curve: SAI's blending, dilution and persistence follow the brush over the
     /// paint, not the hand's pressure, and a curve the user draws in the studio bends any of them.
     fn sai_flat_curve() -> Option<&'static [(&'static str, &'static str)]> {
@@ -3196,7 +3190,6 @@ pub(crate) mod tests {
             ..Brush::round_pen()
         };
         let none: Option<&[(&str, &str)]> = None;
-        let wet = sai_wet_curve();
         let flat = sai_flat_curve();
         vec![
             brush(
