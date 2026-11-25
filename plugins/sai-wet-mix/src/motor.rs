@@ -153,6 +153,15 @@ pub struct Params {
     /// Whether the stroke's opacity is capped at the dab's ink (as SAI's density caps a stroke),
     /// rather than each dab building over the last towards the opacity slider.
     pub capped: bool,
+    /// How much of its own ink a dab lays, over what the stroke's opacity slider says: the
+    /// brush's own opacity, 0..1.
+    pub opacity: f32,
+    /// How far the mixes lean away from grey, as a chroma multiplier: 1 the mix as it comes, 1.2
+    /// a fifth past itself, 2 twice as strong, 0 dulled to grey.
+    pub saturation: f32,
+    /// How much a mix keeps the brush's own lightness, 0..1: 0 the mix's as it comes, 1 the
+    /// brush's lightness whatever it mixed with.
+    pub lightness: f32,
     /// Blending, dilution and persistence, each bent by the pen's pressure.
     pub curves: [Curve; 3],
     /// The dab's tip as a picture (its grey, how much it paints: the app's straight greys, 255
@@ -180,6 +189,9 @@ impl Default for Params {
             keep_wet: false,
             taps: 1,
             capped: false,
+            opacity: 1.0,
+            saturation: 1.2,
+            lightness: 0.0,
             tip: None,
             curves: [Curve::backwards(0.0), Curve::backwards(0.0), Curve::flat()],
         }
@@ -193,12 +205,12 @@ impl Params {
     pub fn read(bytes: &[u8]) -> Option<Params> {
         let after = bytes.strip_prefix(MAGIC)?;
         let (&version, after) = after.split_first()?;
-        if version > 4 {
+        if version > 5 {
             return None;
         }
         let (reals, tail_from) = match version {
             1 => (10, 40),
-            2 => (12, 48),
+            5 => (15, 60),
             _ => (12, 48),
         };
         let mut reals = vec![0.0_f32; reals];
@@ -225,6 +237,11 @@ impl Params {
         let grain = next();
         let drag = if version >= 2 { next() } else { 0.0 };
         let blur = if version >= 2 { next() } else { 0.0 };
+        // the brush's own opacity, and the colour's corrections
+        let (opacity, saturation, lightness) = match version {
+            5 => (next().clamp(0.0, 1.0), next().clamp(0.0, 2.0), next().clamp(0.0, 1.0)),
+            _ => (1.0, 1.2, 0.0),
+        };
         let mut tail = tail.iter().copied();
         let mut next_byte = || tail.next().unwrap_or(0);
         let paint_mode = next_byte();
@@ -239,6 +256,8 @@ impl Params {
             _ => [Curve::read(&mut tail), Curve::read(&mut tail), Curve::read(&mut tail)],
         };
         let tip = if version < 4 {
+            // (a version 3 write carried a tip, and read never took it: the picked tips were
+            // written and lost. Version 4's and 5's read.)
             None
         } else {
             let has = tail.next().unwrap_or(0) != 0;
@@ -278,6 +297,9 @@ impl Params {
             keep_wet,
             taps,
             capped,
+            opacity,
+            saturation,
+            lightness,
             curves,
             tip,
         })
@@ -287,7 +309,7 @@ impl Params {
     pub fn write(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(MAGIC);
-        bytes.push(3);
+        bytes.push(5);
         for v in [
             self.size,
             self.min_size,
@@ -301,6 +323,9 @@ impl Params {
             self.grain,
             self.drag,
             self.blur,
+            self.opacity,
+            self.saturation,
+            self.lightness,
         ] {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
@@ -421,6 +446,15 @@ pub fn data_from_text(section: &[(String, String)]) -> Vec<u8> {
     if let Some(v) = value("taps") {
         p.taps = v.clamp(1.0, 3.0) as u8;
     }
+    if let Some(v) = value("opacity") {
+        p.opacity = v.clamp(0.0, 1.0);
+    }
+    if let Some(v) = value("saturation").or_else(|| value("chroma")) {
+        p.saturation = v.clamp(0.0, 2.0);
+    }
+    if let Some(v) = value("lightness") {
+        p.lightness = v.clamp(0.0, 1.0);
+    }
     for (key, value) in section {
         if let Some(at) = curve_at(key)
             && let Some(curve) = Curve::from_text(value)
@@ -469,7 +503,7 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 
 /// Linear light to OKLab (Björn Ottosson's matrices), where a mix of two colours keeps the chroma
 /// both brought: blue and red make a vivid purple, a long mix never drifts grey.
-fn linear_to_oklab(c: [f32; 3]) -> [f32; 3] {
+pub fn linear_to_oklab(c: [f32; 3]) -> [f32; 3] {
     let [r, g, b] = c;
     let l = 0.412_221_47_f32.mul_add(r, 0.536_332_54 * g) + 0.051_445_993 * b;
     let m = 0.211_903_5_f32.mul_add(r, 0.680_699_5 * g) + 0.107_396_95 * b;
@@ -483,7 +517,7 @@ fn linear_to_oklab(c: [f32; 3]) -> [f32; 3] {
 }
 
 /// OKLab to linear light.
-fn oklab_to_linear(c: [f32; 3]) -> [f32; 3] {
+pub fn oklab_to_linear(c: [f32; 3]) -> [f32; 3] {
     let [l_, m_, s_] = [
         c[0] + 0.396_337_78_f32 * c[1] + 0.215_803_76 * c[2],
         c[0] - 0.105_561_35_f32 * c[1] - 0.063_854_17 * c[2],
@@ -506,20 +540,42 @@ fn mix_oklab(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 
 /// How much of its chroma a mix of the canvas keeps: a plain lerp pulls a mix towards grey, and
 /// pigment is not to wash out, so the mix leans a fifth past itself away from grey.
-const CHROMA_KEPT: f32 = 1.2;
-
 /// [`mix_oklab`], with the mix's chroma held up: a blend of two colours keeps more of the
 /// saturation the two brought.
-fn mix_saturated(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+fn mix_saturated(a: [f32; 3], b: [f32; 3], t: f32, keep: f32) -> [f32; 3] {
     let mixed = mix_oklab(a, b, t);
+    // the correction leans on a real mix of two colours: a colour alone has nothing to correct,
+    // and a mix already as far as the more saturated of its two needs no more (a correction
+    // applied again and again to what it corrected is what walked a quiet blue round the wheel)
+    if t <= 0.0001 || t >= 0.9999 || keep <= 1.0 {
+        return mixed;
+    }
     let lab = linear_to_oklab(mixed);
     let chroma = lab[1].hypot(lab[2]);
     if chroma < 0.0001 {
         return mixed;
     }
-    let keep = chroma * (CHROMA_KEPT - 1.0);
-    let pushed = [lab[0], lab[1] + lab[1] / chroma * keep, lab[2] + lab[2] / chroma * keep];
-    oklab_to_linear(pushed).map(|c| c.clamp(0.0, 1.0))
+    let (a_lab, b_lab) = (linear_to_oklab(a), linear_to_oklab(b));
+    let most = a_lab[1].hypot(a_lab[2]).max(b_lab[1].hypot(b_lab[2]));
+    let mut want = chroma * keep.clamp(1.0, 4.0);
+    if want > most {
+        want = most;
+    }
+    if want <= chroma {
+        return mixed;
+    }
+    // the push keeps the hue: the chroma grows along the direction it already had, held to what
+    // the gamut takes (a push past it, cut by the channels, is what turned blue purple)
+    let (a_dir, b_dir) = (lab[1] / chroma, lab[2] / chroma);
+    for _ in 0..8 {
+        let pushed = [lab[0], a_dir * want, b_dir * want];
+        let out = oklab_to_linear(pushed);
+        if out.iter().all(|c| (-0.0001..=1.0001).contains(c)) {
+            return out.map(|c| c.clamp(0.0, 1.0));
+        }
+        want *= 0.8;
+    }
+    mixed
 }
 
 // ---------------------------------------------------------------------------
@@ -826,7 +882,7 @@ impl Stroke {
                 stroke.canvas_alpha = alpha;
                 stroke.canvas_seen = true;
                 stroke.brush = if alpha > 0.0001 {
-                    mix_saturated(fg, colour.map(srgb_to_linear), stroke.p.blending * alpha * wet)
+                    mix_saturated(fg, colour.map(srgb_to_linear), stroke.p.blending * alpha * wet, stroke.p.saturation)
                 } else {
                     fg
                 };
@@ -970,7 +1026,7 @@ impl Stroke {
 
         if p.eraser || self.tool == 1 {
             // takes paint away as the studio page's eraser does: the tooth bites the same
-            dab.flow = dab_density;
+            dab.flow = dab_density * p.opacity;
             dab.strength = p.grain * (1.0 - dab_density * tip_mask_depth);
             self.out.push(dab);
             self.dab_count += 1;
@@ -979,11 +1035,20 @@ impl Stroke {
         }
 
         // the deposit: the dilution waters it everywhere, so a wet brush lays thin and a dry
-        // brush lays its ink
-        let deposit = dab_density * (1.0 - watery);
+        // brush lays its ink; the brush's own opacity holds it down besides (the app's smudge
+        // path reads the flow, not a dab's opacity, so this is where the brush's own goes)
+        let deposit = dab_density * (1.0 - watery) * p.opacity;
 
-        // the colour it lays: the reservoir, in the studio page's vivid lightness-kept chroma
-        let mut mix = self.brush.map(linear_to_srgb);
+        // the colour it lays: the reservoir, its lightness kept to the brush's own as far as the
+        // brush says, then the studio page's vivid lightness-kept chroma
+        let mut mix_linear = self.brush;
+        if p.lightness > 0.001 {
+            let lab = linear_to_oklab(mix_linear);
+            let own = linear_to_oklab(self.colour.map(srgb_to_linear));
+            mix_linear = oklab_to_linear([lab[0] + (own[0] - lab[0]) * p.lightness, lab[1], lab[2]])
+                .map(|c| c.clamp(0.0, 1.0));
+        }
+        let mut mix = mix_linear.map(linear_to_srgb);
         if p.paint_mode == 1 {
             let lum = 0.2126 * mix[0] + 0.7152 * mix[1] + 0.0722 * mix[2];
             for c in &mut mix {
@@ -1130,9 +1195,10 @@ impl Stroke {
             if self.reading_alpha > 0.0001 {
                 // what the canvas and the foreground colour make together, as the blending says,
                 // mixed in OKLab
-                let target = mix_saturated(fg, self.reading, (bend * self.reading_alpha).clamp(0.0, 1.0));
-                // and the brush takes that on only as fast as its persistence lets it
-                self.brush = mix_saturated(self.brush, target, (1.0 - hold).clamp(0.0, 1.0));
+                let target = mix_saturated(fg, self.reading, (bend * self.reading_alpha).clamp(0.0, 1.0), self.p.saturation);
+                // and the brush takes that on only as fast as its persistence lets it — plainly,
+                // for the mix was corrected once already
+                self.brush = mix_oklab(self.brush, target, (1.0 - hold).clamp(0.0, 1.0));
             }
             self.canvas_alpha = self.reading_alpha;
             self.canvas_seen = true;

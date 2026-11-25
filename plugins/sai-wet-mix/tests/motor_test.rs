@@ -92,3 +92,50 @@ fn the_brush_preset_s_mix_over_red_reaches_purple() {
     println!("final reservoir: {:?}", s.brush);
     assert!(s.brush[0] > 0.3, "a brush over red for a stroke's length leans to what blending makes of red: {:?}", s.brush);
 }
+
+/// A quiet blue, laid over the same blue again and again, stays that blue: a correction of the
+/// mixes applied again and again is what walked it round the wheel to a purple, and piled its
+/// chroma past anything either colour had.
+#[test]
+fn a_mix_correction_keeps_the_hue_and_the_chroma_of_its_colours() {
+    // a blue with some grey in it
+    let fg = [0.25_f32, 0.35, 0.7];
+    let mut p = Params::default();
+    p.blending = 0.65;
+    p.persistence = 0.72;
+    p.saturation = 1.2;
+    let mut stroke = Stroke::new(p.clone(), fg, 1.0, 34.0, 0, 0, Some(under_square([60, 80, 160, 255], 64)));
+    let lab = linear_to_oklab(fg.map(srgb_to_linear));
+    let hue_of = |c: [f32; 3]| linear_to_oklab(c.map(srgb_to_linear))[1].atan2(linear_to_oklab(c.map(srgb_to_linear))[2]);
+    let chroma_of = |c: [f32; 3]| {
+        let l = linear_to_oklab(c.map(srgb_to_linear));
+        l[1].hypot(l[2])
+    };
+    let mut first_hue = None;
+    for i in 0..80 {
+        stroke.add(&[[100.0 + i as f32, 100.0, 0.6, 0.0, 0.0, 1.0, 0.0]]);
+        stroke.told(&[[0.24, 0.31, 0.63, 0.6]]);
+    }
+    stroke.finish();
+    let mut worst_hue = 0.0_f32;
+    let mut most_chroma = 0.0_f32;
+    let mut paints = 0;
+    for dab in &stroke.out {
+        if dab.flags & OWN_COLOUR == 0 {
+            continue;
+        }
+        paints += 1;
+        let hue = hue_of(dab.colour);
+        let first = *first_hue.get_or_insert(hue);
+        let apart = (hue - first).abs();
+        let apart = apart.min((apart - std::f32::consts::PI).abs());
+        worst_hue = worst_hue.max(apart);
+        most_chroma = most_chroma.max(chroma_of(dab.colour));
+    }
+    eprintln!("dabs {paints}: worst hue walk {worst_hue:.4} rad, most chroma {most_chroma:.4} (fg {})", chroma_of(fg));
+    assert!(paints > 40, "the stroke laid its dabs");
+    assert!(worst_hue < 0.2, "the hue walked {worst_hue:.4} rad round the wheel");
+    // its chroma never passes the more saturated of the two colours it mixed, by a fifth at most
+    let canvas = [0.24_f32, 0.31, 0.63];
+    assert!(most_chroma <= chroma_of(fg).max(chroma_of(canvas)) * 1.25 + 0.01, "the chroma ran away to {most_chroma}");
+}

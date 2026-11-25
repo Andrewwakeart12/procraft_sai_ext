@@ -3167,7 +3167,7 @@ pub(crate) mod tests {
     /// plugins/sai-wet-mix/src/motor.rs: the magic and version, then the reals, the sixth of
     /// which is the blending), for the tests here to see what a studio touch wrote.
     pub(crate) fn read_sai_blending(bytes: &[u8]) -> Option<f32> {
-        if !bytes.starts_with(b"SAIMIX\x03") {
+        if bytes.len() < 8 || !bytes.starts_with(b"SAIMIX") || bytes[6] < 2 || bytes[6] > 5 {
             return None;
         }
         let at = 6 + 1 + 5 * 4;

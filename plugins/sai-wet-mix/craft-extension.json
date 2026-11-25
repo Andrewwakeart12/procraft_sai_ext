@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "io.github.artcraftandroid.sai-wet-mix",
   "name": "SAI wet mix",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "holds": [
     "hooks",
     "brushes"

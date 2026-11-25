@@ -2201,6 +2201,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     var studioOpen by mutableStateOf(false)
         private set
 
+    /** The studio screen holds a plugin's brush studio as its last page: the brush is one its engine draws. */
+    var studioPlugin by mutableStateOf(false)
+        private set
+
     /**
      * The drawing pad's surface has drawn: until then the pad is covered, since its surface punches
      * through to the canvas's until it has a frame of its own.
@@ -7005,11 +7009,24 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** Opens the studio on the current tool's brush. */
     fun openStudio() {
         val s = session ?: return
-        // a brush a plugin's brush engine draws opens in that plugin's own studio
+        // a brush a plugin's brush engine draws opens in that plugin's own studio: shown as this
+        // studio's last page, in the studio's own style, its rows the plugin's
         s.brushStudioAction()?.let {
+            studioPlugin = true
             runPluginAction(it)
+            // the studio's pad and name, as any brush's, so Cancel and Done go back as they do
+            if (panel != Panel.BRUSHES) closePanels()
+            studioName = s.studioBegin()
+            studioDual = s.studioIsDual()
+            studioSecond = false
+            otherPartTab = 0
+            studioCombineMode = s.studioCombineMode().toInt()
+            padColor = if (lightInterface) PAD_BLACK else PAD_WHITE
+            readStudio()
+            studioOpen = true
             return
         }
+        studioPlugin = false
         // the brush library stays open under it, so Cancel and Done go back to it
         if (panel != Panel.BRUSHES) closePanels()
         studioName = s.studioBegin()
@@ -7332,6 +7349,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** Closes the studio: [keep] keeps the edits, otherwise the brush goes back to how it opened. */
     fun closeStudio(keep: Boolean) {
         session?.studioEnd(keep)
+        // a plugin's studio shown here closes with the studio
+        if (studioPlugin) closePluginPanel()
+        studioPlugin = false
         // a new brush cancelled is thrown away
         if (!keep && studioNew) currentBrush?.let { session?.deleteBrush(it.set, it.index) }
         studioNew = false

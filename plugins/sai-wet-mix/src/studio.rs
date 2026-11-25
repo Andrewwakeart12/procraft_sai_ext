@@ -67,6 +67,9 @@ enum Field {
     KeepWet,
     Taps,
     Capped,
+    Opacity,
+    Saturation,
+    Lightness,
 }
 
 /// The studio, while it is open.
@@ -157,8 +160,8 @@ impl Studio {
             &mut rows,
             &mut self.rows,
             format!(
-                r#"{{ "type": "choice", "label": "Page", "options": ["Ink", "Wet", "Path"], "chosen": {} }}"#,
-                self.page.min(2)
+                r#"{{ "type": "choice", "label": "Page", "options": ["Ink", "Wet", "Path", "Colour"], "chosen": {} }}"#,
+                self.page.min(3)
             ),
             Does::Page,
         );
@@ -204,6 +207,7 @@ impl Studio {
                 text(&mut rows, &mut self.rows, "What a dab lays, and its edge.");
                 percent(&mut rows, &mut self.rows, Field::MinSize, "Min size", p.min_size);
                 percent(&mut rows, &mut self.rows, Field::Density, "Density", p.density);
+                percent(&mut rows, &mut self.rows, Field::Opacity, "Opacity", p.opacity);
                 percent(&mut rows, &mut self.rows, Field::MinDensity, "Min density", p.min_density);
                 percent(&mut rows, &mut self.rows, Field::Hardness, "Hardness", p.hardness);
                 percent(&mut rows, &mut self.rows, Field::Grain, "Grain", p.grain);
@@ -235,6 +239,26 @@ impl Studio {
                     ["Dries", "Stays wet"],
                     usize::from(p.keep_wet),
                 );
+                reset(&mut rows, &mut self.rows);
+            }
+            // the colour's corrections: how the mixes lean away from grey, and how they keep
+            // the brush's lightness
+            3 => {
+                text(
+                    &mut rows,
+                    &mut self.rows,
+                    "How the mixes are corrected: their chroma away from grey, their lightness towards the brush's own.",
+                );
+                push(
+                    &mut rows,
+                    &mut self.rows,
+                    format!(
+                        r#"{{ "type": "slider", "label": "Saturation", "least": 0, "most": 200, "step": 5, "value": {}, "unit": " %" }}"#,
+                        number(p.saturation * 100.0)
+                    ),
+                    Does::Set(Field::Saturation),
+                );
+                percent(&mut rows, &mut self.rows, Field::Lightness, "Lightness", p.lightness);
                 reset(&mut rows, &mut self.rows);
             }
             // the path and the dab's questions
@@ -296,7 +320,7 @@ impl Studio {
         apply_tip(pending);
         let Some(does) = self.rows.get(row).cloned() else { return };
         match does {
-            Does::Page => self.page = (value.max(0.0) as usize).min(2),
+            Does::Page => self.page = (value.max(0.0) as usize).min(3),
             Does::Nothing => {}
             Does::Reset => {
                 if let Some(original) = self.original.clone() {
@@ -323,6 +347,9 @@ impl Studio {
                     Field::Grain => p.grain = (value / 100.0).clamp(0.0, 1.0),
                     Field::Drag => p.drag = (value / 100.0).clamp(0.0, 1.0),
                     Field::Blur => p.blur = (value / 100.0).clamp(0.0, 1.0),
+                    Field::Opacity => p.opacity = (value / 100.0).clamp(0.0, 1.0),
+                    Field::Saturation => p.saturation = (value / 100.0).clamp(0.0, 2.0),
+                    Field::Lightness => p.lightness = (value / 100.0).clamp(0.0, 1.0),
                 }
                 write_data(&p.write());
             }

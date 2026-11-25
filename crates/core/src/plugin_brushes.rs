@@ -2876,8 +2876,8 @@ mod tests {
         };
 
         let mut failures: Vec<String> = Vec::new();
-        let pages = ["Ink", "Wet", "Path"];
-        for page_at in 0..3 {
+        let pages = ["Ink", "Wet", "Path", "Colour"];
+        for page_at in 0..4 {
             let panel = page(&plugins, 0, page_at as f32);
             for (row_at, row) in panel.rows.iter().enumerate() {
                 let (label, kind) = match row {

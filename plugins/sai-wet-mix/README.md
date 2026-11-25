@@ -63,14 +63,18 @@ the eraser and smudge tools, layers, masks, alpha lock, undo, QuickShape, symmet
 ## The brush studio
 
 The plugin's studio (its action `SAI wet mix brush studio`, which the app opens in place of its
-own for a brush this engine draws) shows the brush's settings as this page names them — density
-and min density, hardness, blending, dilution, persistence, grain, drag and blur, the stabiliser,
-the paint mode, whether it erases, whether its paint stays wet between strokes, and how many
-questions each dab asks of what lies under it. Each change is written back to the brush and draws
-from the next stroke on, and the last row puts the brush back as the studio found it. The dabs'
-tip is the brush's own (its hardness profile) unless a picture was picked for it: **Tip picture**
-on the plugin's card takes a PNG or JPG whose grey is how much each part of the dab paints, kept
-with the one brush the studio is editing, so each brush can have a tip of its own.
+own for a brush this engine draws) shows the brush's settings as this page names them — density,
+opacity, min density, hardness, grain and the paint mode on **Ink**; blending, dilution,
+persistence, drag, blur and whether its paint stays wet between strokes on **Wet**; the
+stabiliser and the dab's questions on **Path**; and how the mixes are corrected on **Colour** —
+their chroma away from grey (**Saturation**, 200% the most, 100% the mix as it comes, where a
+mix of two colours can be as saturated as the more saturated of them but no further), and how
+much a mix keeps the brush's lightness (**Lightness**). Each change is written back to the brush
+and draws from the next stroke on, and the last row puts the brush back as the studio found it.
+The dabs' tip is the brush's own (its hardness profile) unless a picture was picked for it:
+**Tip picture** on the plugin's card takes a PNG or JPG whose grey is how much each part of the
+dab paints, kept with the one brush the studio is editing, so each brush can have a tip of its
+own. On the app the studio opens as a page of the brush studio itself, in its style.
 
 ## What the app hands it
 
