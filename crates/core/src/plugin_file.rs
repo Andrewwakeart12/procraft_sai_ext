@@ -3099,6 +3099,108 @@ pub(crate) mod tests {
         assert_eq!((name.as_str(), brushes.len()), ("Fills", 6));
     }
 
+    /// The id the SAI wet mix plugin's engine goes by.
+    const SAI_WET_MIX: &str = "io.github.artcraftandroid.sai-wet-mix.sai";
+
+    /// A brush of the SAI wet mix motor's data: the parameters, as the plugin's `Engine/Data.bin`
+    /// keeps them (see plugins/sai-wet-mix/src/motor.rs).
+    fn sai_data(
+        size: f32,
+        min_size: f32,
+        density: f32,
+        min_density: f32,
+        hardness: f32,
+        blending: f32,
+        dilution: f32,
+        persistence: f32,
+        stabilizer: f32,
+        grain: f32,
+        paint_mode: u8,
+        eraser: bool,
+    ) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"SAIMIX");
+        bytes.push(1);
+        for v in [size, min_size, density, min_density, hardness, blending, dilution, persistence, stabilizer, grain] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        bytes.push(paint_mode);
+        bytes.push(u8::from(eraser));
+        bytes
+    }
+
+    /// The SAI wet mix brushes, the set the plugin's `brushes.brushset` holds: the motor's six
+    /// presets (see the studio page's `BRUSH_PRESETS`), each drawn by the plugin's engine, whose
+    /// data its parameters are.
+    pub(crate) fn sai_brushes() -> Vec<procraft_engine::brush::Brush> {
+        use procraft_engine::brush::{Brush, OutsideBrush};
+        let brush = |name: &str, size: f32, data: Vec<u8>| Brush {
+            name: name.to_owned(),
+            // the size slider holds at the brush's own
+            max_size: size,
+            min_size: 1.0,
+            engine: Some(OutsideBrush { engine: SAI_WET_MIX.to_owned(), data: data.into() }),
+            ..Brush::round_pen()
+        };
+        vec![
+            brush("Pencil", 8.0, sai_data(8.0, 0.25, 0.92, 0.20, 0.82, 0.12, 0.05, 0.20, 3.0, 0.42, 0, false)),
+            brush("Brush", 34.0, sai_data(34.0, 0.15, 0.78, 0.10, 0.45, 0.65, 0.35, 0.72, 4.0, 0.18, 0, false)),
+            brush("Watercolour", 46.0, sai_data(46.0, 0.20, 0.52, 0.05, 0.25, 0.82, 0.68, 0.85, 5.0, 0.28, 0, false)),
+            brush("Acrylic", 38.0, sai_data(38.0, 0.30, 0.95, 0.35, 0.75, 0.42, 0.12, 0.55, 3.0, 0.24, 1, false)),
+            brush("Blender", 48.0, sai_data(48.0, 0.25, 0.45, 0.10, 0.12, 0.98, 0.94, 0.94, 6.0, 0.06, 0, false)),
+            brush("Eraser", 36.0, sai_data(36.0, 0.20, 0.90, 0.15, 0.65, 0.0, 0.0, 0.0, 4.0, 0.05, 0, true)),
+        ]
+    }
+
+    /// [`sai_brushes`] as a set file called SAI Wet Mix, as the app writes one to share.
+    pub(crate) fn sai_brushes_file() -> Vec<u8> {
+        let s = crate::CanvasSession::new(100, 100);
+        let brushes = sai_brushes();
+        let count = brushes.len();
+        {
+            let mut st = s.shared.lock();
+            let origins = vec![None; count];
+            let icon = crate::brush_library::IMPORTED_ICON;
+            let set =
+                crate::brush_library::LibrarySet { name: "SAI Wet Mix".to_owned(), brushes, origins, icon, plugin: None };
+            st.library.insert(0, set);
+        }
+        s.brushes_as_set_file(0, 0..count, "SAI Wet Mix", 1).unwrap()
+    }
+
+    /// Where the SAI wet mix plugin keeps its brushes.
+    fn sai_brushes_path() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/sai-wet-mix").join(BRUSH_SET)
+    }
+
+    /// Writes the SAI wet mix plugin's `brushes.brushset` once [`sai_brushes`] changes (then pack
+    /// the plugin again): `cargo test -p procraft-core write_the_sai_brushes -- --ignored`.
+    #[test]
+    #[ignore]
+    fn write_the_sai_brushes() {
+        std::fs::write(sai_brushes_path(), sai_brushes_file()).unwrap();
+    }
+
+    #[test]
+    fn the_sai_wet_mix_plugin_holds_its_brushes_as_written_now_byte_for_byte() {
+        let made = sai_brushes_file();
+        assert!(made == sai_brushes_file(), "a set file is written the same each time");
+        let kept = std::fs::read(sai_brushes_path()).unwrap();
+        assert!(kept == made, "plugins/sai-wet-mix/{BRUSH_SET} is old: write_the_sai_brushes, then pack it");
+        let (name, brushes) = procraft_engine::brushfile::read_set(&kept).unwrap();
+        assert_eq!((name.as_str(), brushes.len()), ("SAI Wet Mix", 6));
+        // each brush drawn by the plugin's engine, its data kept as it is
+        for brush in &brushes {
+            let Some((engine, data)) = &brush.engine else { panic!("{} has no engine", brush.name) };
+            assert_eq!(engine, SAI_WET_MIX, "{}", brush.name);
+            assert!(
+                data.starts_with(b"SAIMIX") && data.len() == 6 + 1 + 40 + 2,
+                "{}'s data isn't the motor's",
+                brush.name
+            );
+        }
+    }
+
     #[test]
     fn a_plugin_s_brushes_are_a_set_file_that_reads_from_interface_14() {
         let module = a_module();

@@ -6302,9 +6302,9 @@ mod tests {
                 assert!(same_value(&got, value), "{id} off: {now}: {got}, not {value}");
             }
         }
-        // fourteen in all, each off as the app comes
+        // fifteen in all, each off as the app comes
         let plugins = app_at(&dir);
-        assert_eq!(plugins.plugins().len(), 14);
+        assert_eq!(plugins.plugins().len(), 15);
         assert!(plugins.plugins().iter().all(|p| !p.on));
         let _ = std::fs::remove_dir_all(&dir);
     }

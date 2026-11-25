@@ -2337,6 +2337,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The SAI wet mix motor, end to end: the set it comes with added to the library, its brush
+    /// drawn by its engine through the app's strokes, and the paint already on the layer mixed
+    /// into what it lays, the colours under its dabs told back as the app does.
+    #[test]
+    fn the_sai_wet_mix_motor_mixes_the_paint_under_its_dabs() {
+        use crate::{PenSample, PointerKind};
+        let Some(s) = crate::tests::session(400, 400) else { return };
+        let packed = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "sai-wet-mix").unwrap().1;
+        let dir = std::env::temp_dir().join(format!("procraft-sai-motor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugins = crate::Plugins::with_store(dir.to_string_lossy().into_owned());
+        assert_eq!(plugins.install(packed.to_vec()), None);
+        let id = plugins.plugins().into_iter().find(|p| p.name == "SAI wet mix").unwrap().id;
+        assert!(plugins.set_on(id, true));
+        s.use_plugins(std::sync::Arc::clone(&plugins));
+
+        // the set it comes with, into the library
+        let set_bytes =
+            std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins/sai-wet-mix/brushes.brushset")).unwrap();
+        let read = crate::read_brushes(set_bytes, Some("sai.brushset".to_owned())).unwrap();
+        let set = s.add_brushes_read(read, 0).unwrap();
+        // its Brush: the wet mixer with blending .65, dilution .35, persistence .72
+        assert!(s.select_brush(set, 1));
+        s.wait_for_look();
+
+        // red on the layer first, a band the stroke goes over
+        s.set_color(1.0, 0.0, 0.0);
+        s.set_brush_size(0.5);
+        let band: Vec<PenSample> = (0..=60).map(|i| crate::tests::sample(50.0 + i as f32 * 5.0, 200.0, f64::from(i) * 8.0)).collect();
+        s.stroke_begin(PointerKind::Stylus, band[..1].to_vec());
+        s.stroke_add(band[1..].to_vec());
+        s.stroke_end(vec![]);
+
+        // the motor's brush across it in blue: where it lays, what it found and what it carries
+        // have made a third colour
+        s.set_color(0.0, 0.0, 1.0);
+        assert!(s.select_brush(set, 1));
+        s.wait_for_look();
+        let across: Vec<PenSample> =
+            (0..=60).map(|i| crate::tests::sample(100.0 + i as f32 * 4.0, 200.0, f64::from(i) * 8.0)).collect();
+        s.stroke_begin(PointerKind::Stylus, across[..1].to_vec());
+        for some in across[1..].chunks(8) {
+            s.stroke_add(some.to_vec());
+        }
+        s.stroke_end(vec![]);
+        let pixel = crate::tests::pixel(&s, 200, 200);
+        eprintln!("over the band: {pixel:?}");
+        assert!(pixel[0] > 120, "what it laid over red picked red up: {pixel:?}");
+        assert!(pixel[2] > 80, "what it laid over red keeps its own blue: {pixel:?}");
+        assert!(pixel[0] < 250 && pixel[2] < 250, "a mix of the two, not one alone: {pixel:?}");
+        let late = crate::tests::pixel(&s, 300, 200);
+        eprintln!("further along: {late:?}");
+        assert!(late[0] > 120 && late[2] > 80, "mixing along the stroke too: {late:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// An airbrush's engine is handed the pen again while it holds still, and lays its dabs as
     /// the time passes.
     #[test]

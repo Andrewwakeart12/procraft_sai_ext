@@ -1,0 +1,751 @@
+//! The SAI-style wet-mix motor, as the studio page (`sai_style_wet_mix_brush_motor_studio.html`)
+//! draws it, as a brush engine's strokes and dabs.
+//!
+//! - All mixing is in linear light: the colours the app hands over (sRGB 0..1, the layer's pixels
+//!   as it stores them) go through the sRGB transfer both ways, and the wet reservoir, the pickup
+//!   and the compositing maths work on linear RGB.
+//! - A stroke's samples walk a Catmull-Rom spline (eased by a stabiliser like the studio's), laying
+//!   dabs as far apart as a share of the dab's radius carries, and each dab asks the colours under
+//!   where it lands (the app's `tells under` dabs), which answer before the stroke's next samples:
+//!   the reservoir is a batch late at most, as the app's guide says.
+//! - The brush keeps no paint with its layer: every stroke is dry the moment it is laid, as SAI's
+//!   brushes are.
+
+use crate::rec::Record;
+
+// ---------------------------------------------------------------------------
+// Brush parameters
+// ---------------------------------------------------------------------------
+
+/// What a brush of the motor is set to, as its data keeps it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Params {
+    /// The brush's size at full pressure, canvas pixels of diameter (the size slider's own, where
+    /// the app's goes by, is handed to a stroke as it begins).
+    pub size: f32,
+    /// How small a light pen's dab stays, 0..1 of the size.
+    pub min_size: f32,
+    /// How much ink a full-pressure dab carries, 0..1.
+    pub density: f32,
+    /// How much ink a light pen's dab carries at the least, 0..1.
+    pub min_density: f32,
+    /// The edge of the dab: 0 soft all the way in, 1 hard at the rim.
+    pub hardness: f32,
+    /// How much paint the bristles pick up from the canvas, 0..1.
+    pub blending: f32,
+    /// How watery the paint lays, 0..1.
+    pub dilution: f32,
+    /// How long the brush holds what it has picked up before the foreground colour takes over, 0..1.
+    pub persistence: f32,
+    /// How much the stroke's path is smoothed (the studio's stabiliser, 0..10).
+    pub stabilizer: f32,
+    /// How strongly the paper's tooth bites into the dab, 0..1.
+    pub grain: f32,
+    /// 0 normal, 1 vivid, 2 multiply.
+    pub paint_mode: u8,
+    /// Whether it takes paint away.
+    pub eraser: bool,
+}
+
+impl Default for Params {
+    fn default() -> Params {
+        Params {
+            size: 34.0,
+            min_size: 0.15,
+            density: 0.78,
+            min_density: 0.10,
+            hardness: 0.45,
+            blending: 0.65,
+            dilution: 0.35,
+            persistence: 0.72,
+            stabilizer: 4.0,
+            grain: 0.18,
+            paint_mode: 0,
+            eraser: false,
+        }
+    }
+}
+
+impl Params {
+    /// The brush's data (see [`Params::write`]) as parameters; none if it isn't one. What is out
+    /// of range is taken to its edge.
+    pub fn read(bytes: &[u8]) -> Option<Params> {
+        let after = bytes.strip_prefix(MAGIC)?.strip_prefix(&[1][..])?;
+        let mut reals = [0.0_f32; 10];
+        let (words, tail) = after.split_at(40);
+        for (v, word) in reals.iter_mut().zip(words.as_chunks::<4>().0) {
+            *v = f32::from_le_bytes(*word);
+        }
+        if reals.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let [size, min_size, density, min_density, hardness, blending, dilution, persistence, stabilizer, grain] = reals;
+        let (paint_mode, eraser) = (tail.first().copied().unwrap_or(0), tail.get(1).copied().unwrap_or(0));
+        Some(Params {
+            size: size.max(1.0),
+            min_size: unit(min_size),
+            density: unit(density),
+            min_density: unit(min_density),
+            hardness: unit(hardness),
+            blending: unit(blending),
+            dilution: unit(dilution),
+            persistence: unit(persistence),
+            stabilizer: stabilizer.clamp(0.0, 10.0),
+            grain: unit(grain),
+            paint_mode: paint_mode.min(2),
+            eraser: eraser != 0,
+        })
+    }
+
+    /// The brush's data as it is kept with it (`Engine/Data.bin` of its folder).
+    pub fn write(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(MAGIC);
+        bytes.push(1);
+        for v in [
+            self.size,
+            self.min_size,
+            self.density,
+            self.min_density,
+            self.hardness,
+            self.blending,
+            self.dilution,
+            self.persistence,
+            self.stabilizer,
+            self.grain,
+        ] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        bytes.push(self.paint_mode);
+        bytes.push(u8::from(self.eraser));
+        bytes
+    }
+}
+
+/// The magic a brush's data and a `.saimix` file's binary brush begin with; a version byte follows.
+pub const MAGIC: &[u8; 6] = b"SAIMIX";
+
+fn unit(v: f32) -> f32 {
+    v.clamp(0.0, 1.0)
+}
+
+/// The brush's data from a `.saimix` file's section: `key = value` lines. What is missing stays as
+/// the defaults say, what is out of range is taken to its edge.
+pub fn data_from_text(section: &[(String, String)]) -> Vec<u8> {
+    let mut p = Params { ..Params::default() };
+    let value = |key: &str| -> Option<f32> {
+        section.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).and_then(|(_, v)| v.trim().parse::<f32>().ok())
+    };
+    let word = |key: &str| -> Option<u8> {
+        section.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).and_then(|(_, v)| {
+            let v = v.trim();
+            if v.eq_ignore_ascii_case("normal") {
+                Some(0)
+            } else if v.eq_ignore_ascii_case("vivid") {
+                Some(1)
+            } else if v.eq_ignore_ascii_case("multiply") {
+                Some(2)
+            } else {
+                v.parse::<f32>().ok().map(|v| v as u8)
+            }
+        })
+    };
+    let yes = |key: &str| -> Option<bool> {
+        section.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| {
+            let v = v.trim().to_ascii_lowercase();
+            v == "1" || v == "true" || v == "yes" || v == "on"
+        })
+    };
+    if let Some(v) = value("size") {
+        p.size = v.max(1.0);
+    }
+    if let Some(v) = value("min_size").or_else(|| value("minsize")) {
+        p.min_size = unit(v);
+    }
+    if let Some(v) = value("density") {
+        p.density = unit(v);
+    }
+    if let Some(v) = value("min_density").or_else(|| value("mindensity")) {
+        p.min_density = unit(v);
+    }
+    if let Some(v) = value("hardness").or_else(|| value("softness").map(|v| 1.0 - v)) {
+        p.hardness = unit(v);
+    }
+    if let Some(v) = value("blending") {
+        p.blending = unit(v);
+    }
+    if let Some(v) = value("dilution") {
+        p.dilution = unit(v);
+    }
+    if let Some(v) = value("persistence") {
+        p.persistence = unit(v);
+    }
+    if let Some(v) = value("stabilizer") {
+        p.stabilizer = v.clamp(0.0, 10.0);
+    }
+    if let Some(v) = value("grain").or_else(|| value("grain_strength")) {
+        p.grain = unit(v);
+    }
+    if let Some(v) = word("paint_mode").or_else(|| word("paintmode")) {
+        p.paint_mode = v.min(2);
+    }
+    if let Some(v) = yes("eraser") {
+        p.eraser = v;
+    }
+    p.write()
+}
+
+// ---------------------------------------------------------------------------
+// Linear light
+// ---------------------------------------------------------------------------
+
+/// sRGB 0..1 to linear light, as the studio page's table does.
+pub fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Linear light 0..1 to sRGB, as the studio page's table does.
+pub fn linear_to_srgb(c: f32) -> f32 {
+    if c <= 0.0 {
+        return 0.0;
+    }
+    if c >= 1.0 {
+        return 1.0;
+    }
+    if c <= 0.0031308 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if edge0 >= edge1 {
+        return if x < edge0 { 0.0 } else { 1.0 };
+    }
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// `a` towards `b` by `t`, each channel.
+fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+
+// ---------------------------------------------------------------------------
+// The paper's tooth, and a dab's tip
+// ---------------------------------------------------------------------------
+
+/// The side of the tooth's tile and of a tip.
+pub const TEXTURE_SIDE: u32 = 128;
+
+/// The studio page's tileable cold-press paper grain, one byte a pixel.
+pub fn paper_grain() -> Vec<u8> {
+    fn hash2d(ix: i32, iy: i32, period: i32) -> f32 {
+        let x = ((ix % period) + period) % period;
+        let y = ((iy % period) + period) % period;
+        let mut n = x.wrapping_mul(374_761_393).wrapping_add(y.wrapping_mul(668_265_263));
+        n = n.wrapping_mul(1_274_126_177) ^ (n >> 13);
+        ((n ^ (n >> 16)) as u32) as f32 / 4_294_967_295.0
+    }
+    fn tile_noise(u: f32, v: f32, freq: i32) -> f32 {
+        let (fx, fy) = ((u * freq as f32).fract(), (v * freq as f32).fract());
+        let (ix, iy) = ((u * freq as f32).floor() as i32, (v * freq as f32).floor() as i32);
+        let (sx, sy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
+        let n00 = hash2d(ix, iy, freq);
+        let n10 = hash2d(ix + 1, iy, freq);
+        let n01 = hash2d(ix, iy + 1, freq);
+        let n11 = hash2d(ix + 1, iy + 1, freq);
+        let nx0 = n00 + (n10 - n00) * sx;
+        let nx1 = n01 + (n11 - n01) * sx;
+        nx0 + (nx1 - nx0) * sy
+    }
+    let side = TEXTURE_SIDE as usize;
+    let mut grain = Vec::with_capacity(side * side);
+    for y in 0..side {
+        for x in 0..side {
+            let (u, v) = (x as f32 / side as f32, y as f32 / side as f32);
+            let n1 = tile_noise(u, v, 8);
+            let n2 = tile_noise(u, v, 16);
+            let n3 = tile_noise(u, v, 32);
+            let combined = n1 * 0.45 + n2 * 0.35 + n3 * 0.20;
+            grain.push((combined * 255.0 + 0.5) as u8);
+        }
+    }
+    grain
+}
+
+/// A dab's tip: the studio page's radial hardness profile, a smoothstep from the edge `h` names
+/// in to the rim, one byte a pixel.
+pub fn tip_mask(hardness: f32) -> Vec<u8> {
+    let side = TEXTURE_SIDE as usize;
+    let half = side as f32 * 0.5;
+    let mut tip = Vec::with_capacity(side * side);
+    for y in 0..side {
+        for x in 0..side {
+            let (dx, dy) = (x as f32 + 0.5 - half, y as f32 + 0.5 - half);
+            let r = (dx * dx + dy * dy).sqrt() / half;
+            let mask = 1.0 - smoothstep(hardness * 0.98, 1.0, r);
+            tip.push((mask * 255.0 + 0.5) as u8);
+        }
+    }
+    tip
+}
+
+// ---------------------------------------------------------------------------
+// Dabs
+// ---------------------------------------------------------------------------
+
+/// A dab, as the app takes it: 24 words.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Dab {
+    pub x: f32,
+    pub y: f32,
+    pub diameter: f32,
+    pub angle: f32,
+    pub ratio: f32,
+    pub opacity: f32,
+    pub flow: f32,
+    pub tip: u32,
+    pub flags: u32,
+    pub colour: [f32; 3],
+    /// The texture's strength in the dab (the tooth, as its bite).
+    pub strength: f32,
+    pub texture_offset: (f32, f32),
+    pub lightness: f32,
+    pub threshold: f32,
+    pub softness: f32,
+    pub paint_share: f32,
+    pub radius: f32,
+    pub extra: [f32; 3],
+    /// A dab that asks the colours under where it lands: how they are weighed (0 the disc).
+    pub kind: u32,
+}
+
+/// Its own colour (the reservoir's), not the stroke's.
+pub const OWN_COLOUR: u32 = 4;
+/// It lays nothing: its engine is told the colours of the layer under it before the stroke's next
+/// samples.
+pub const TELLS_UNDER: u32 = 16384;
+
+impl Dab {
+    pub fn write(&self, out: &mut Vec<u8>) {
+        let words: [u32; 24] = [
+            self.x.to_bits(),
+            self.y.to_bits(),
+            self.diameter.to_bits(),
+            self.angle.to_bits(),
+            self.ratio.to_bits(),
+            self.opacity.to_bits(),
+            self.flow.to_bits(),
+            self.tip,
+            self.flags,
+            self.colour[0].to_bits(),
+            self.colour[1].to_bits(),
+            self.colour[2].to_bits(),
+            self.strength.to_bits(),
+            self.texture_offset.0.to_bits(),
+            self.texture_offset.1.to_bits(),
+            self.lightness.to_bits(),
+            self.threshold.to_bits(),
+            self.softness.to_bits(),
+            self.paint_share.to_bits(),
+            self.radius.to_bits(),
+            self.extra[0].to_bits(),
+            self.extra[1].to_bits(),
+            self.extra[2].to_bits(),
+            self.kind,
+        ];
+        for w in words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What a stroke keeps as it is drawn
+// ---------------------------------------------------------------------------
+
+/// Where a stroke starts, the colours of its layer under it, as the app hands them: a square's
+/// left and top (canvas pixels), its side and its pixels (RGBA8, straight).
+pub struct Under {
+    x0: i32,
+    y0: i32,
+    side: u32,
+    pixels: Vec<u8>,
+}
+
+impl Under {
+    pub fn read(bytes: &[u8]) -> Option<Under> {
+        let word = |i: usize| bytes.get(i * 4..i * 4 + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
+        let (x0, y0, side) = (word(0)? as i32, word(1)? as i32, word(2)?);
+        let pixels = bytes.get(12..)?.to_vec();
+        (pixels.len() as u64 == u64::from(side) * u64::from(side) * 4).then_some(Under { x0, y0, side, pixels })
+    }
+}
+
+/// What a stroke of the motor is, from its first sample to its last.
+pub struct Stroke {
+    p: Params,
+    /// The colour it paints in (sRGB 0..1) and the opacity slider, as the stroke began.
+    colour: [f32; 3],
+    opacity: f32,
+    /// 0 paint, 1 erase, 2 smudge; 0 finger, 1 pen, 2 mouse.
+    tool: u8,
+    pointer: u8,
+    /// The brush's size now (canvas pixels of diameter), as the size slider asks.
+    diameter: f32,
+    /// The wet reservoir, in linear light.
+    brush: [f32; 3],
+    /// How much paint lay under the dabs it last asked about (0 where none), and whether any
+    /// reading has come yet (the first dab's, from the square under where the stroke starts).
+    canvas_alpha: f32,
+    canvas_seen: bool,
+    /// The path: the stabilised points (x, y, pressure), the stabiliser's own, where the input
+    /// last was, how far to the next dab is carried and how many dabs have been laid.
+    points: Vec<[f32; 3]>,
+    stab: [f32; 3],
+    last_raw: [f32; 3],
+    distance_carry: f32,
+    dab_count: u32,
+    /// What it has laid for the app, and what it still wants told.
+    pub out: Vec<Dab>,
+}
+
+/// The distance a dab's centre may lie from the last point before the path takes it (canvas
+/// pixels), as the studio page keeps its path from crowding.
+const POINT_SPACE: f32 = 0.35;
+
+/// How far apart dabs lie, as a share of the dab's radius, as the studio page spaces them.
+const SPACING: f32 = 0.16;
+
+/// The pressure a tap lays with, before any movement tells how fast the hand went.
+const TAP_PRESSURE: f32 = 0.45;
+
+impl Stroke {
+    pub fn new(p: Params, colour: [f32; 3], opacity: f32, diameter: f32, tool: u8, pointer: u8, under: Option<Under>) -> Stroke {
+        let fg = colour.map(srgb_to_linear);
+        let mut stroke = Stroke {
+            p,
+            colour,
+            opacity: opacity.clamp(0.0, 1.0),
+            diameter: diameter.max(1.0),
+            tool,
+            pointer,
+            brush: fg,
+            canvas_alpha: 0.0,
+            canvas_seen: false,
+            points: Vec::new(),
+            stab: [0.0; 3],
+            last_raw: [0.0; 3],
+            distance_carry: 0.0,
+            dab_count: 0,
+            out: Vec::new(),
+        };
+        // the first dab's pickup: what the canvas holds under where the stroke starts, weighed as
+        // the studio page weighs what lies under a dab's footprint
+        if let (false, true) = (p.eraser, p.blending > 0.001)
+            && let Some(under) = under
+        {
+            let radius = (stroke.diameter * 0.5).min(under.side as f32 * 0.5 - 2.0).max(0.5);
+            let (cx, cy) = (under.x0 as f32 + under.side as f32 * 0.5, under.y0 as f32 + under.side as f32 * 0.5);
+            if let Some((alpha, colour)) = sample_under(&under, cx, cy, radius, p.hardness) {
+                stroke.canvas_alpha = alpha;
+                stroke.canvas_seen = true;
+                stroke.brush = mix3(fg, colour, p.blending * alpha);
+            }
+        }
+        stroke
+    }
+
+    /// The stroke's samples, each smoothed by the stabiliser, walked along the spline and laid.
+    pub fn add(&mut self, samples: &[[f32; 7]]) {
+        let alpha = if self.p.stabilizer <= 0.001 {
+            1.0
+        } else {
+            (1.0 - self.p.stabilizer / 11.2).max(0.08)
+        };
+        for s in samples {
+            let (x, y, pressure, ms) = (s[0], s[1], s[2], s[6]);
+            // the pressure the dab lays with: a pen's as it came; a finger's or a mouse's made of
+            // how fast the hand goes, as the studio page makes one
+            let raw = match self.pointer {
+                1 => pressure.clamp(0.0, 1.0),
+                _ if pressure != 1.0 && pressure.is_finite() => pressure.clamp(0.0, 1.0),
+                _ => {
+                    let dt = (ms - self.last_raw[2]).max(1.0);
+                    let dist = (x - self.last_raw[0]).hypot(y - self.last_raw[1]);
+                    let velocity = dist / dt;
+                    let vel = (0.92 - velocity * 0.22).clamp(0.32, 0.95);
+                    vel * (0.45 + 0.55 * ((self.dab_count as f32 + 1.0) / 5.0).min(1.0))
+                }
+            };
+            self.last_raw = [x, y, ms];
+            // where the stroke touches down, it lays its first dab at once, as the studio page's
+            // first touch does
+            if self.points.is_empty() {
+                let init = if self.pointer == 1 || (pressure.is_finite() && pressure != 1.0) { raw } else { TAP_PRESSURE };
+                self.stab = [x, y, init.clamp(0.02, 1.0)];
+                self.stamp(x, y, self.stab[2]);
+                self.points.push(self.stab);
+                continue;
+            }
+            // the stabiliser: an average that leans towards where the hand is
+            self.stab[0] += (x - self.stab[0]) * alpha;
+            self.stab[1] += (y - self.stab[1]) * alpha;
+            self.stab[2] += (raw - self.stab[2]) * alpha.max(0.25);
+            let last = *self.points.last().unwrap_or(&self.stab);
+            if (self.stab[0] - last[0]).hypot(self.stab[1] - last[1]) < POINT_SPACE {
+                continue;
+            }
+            self.points.push(self.stab);
+            let n = self.points.len();
+            if n == 2 {
+                self.segment([self.points[0], self.points[0], self.points[1], self.points[1]]);
+            } else if n >= 4 {
+                let seg = [self.points[n - 4], self.points[n - 3], self.points[n - 2], self.points[n - 1]];
+                self.segment(seg);
+            }
+        }
+    }
+
+    /// The spline from `p0` through `p3`, dabbed as the studio page's walk does: far enough apart
+    /// that their overlap makes a ribbon, near enough that none shows.
+    fn segment(&mut self, [p0, p1, p2, p3]: [[f32; 3]; 4]) {
+        let seg_dist = (p2[0] - p1[0]).hypot(p2[1] - p1[1]);
+        let steps = (seg_dist * 1.5).ceil().max(4.0) as i32;
+        let catmull = |a: f32, b: f32, c: f32, d: f32, t: f32| {
+            let (t2, t3) = (t * t, t * t * t);
+            0.5 * (2.0 * b + (-a + c) * t + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2 + (-a + 3.0 * b - 3.0 * c + d) * t3)
+        };
+        let mut prev = p1;
+        for i in 1..=steps {
+            let t = i as f32 / steps as f32;
+            let p = [
+                catmull(p0[0], p1[0], p2[0], p3[0], t),
+                catmull(p0[1], p1[1], p2[1], p3[1], t),
+                catmull(p0[2], p1[2], p2[2], p3[2], t).clamp(0.02, 1.0),
+            ];
+            let dist = (p[0] - prev[0]).hypot(p[1] - prev[1]);
+            let radius = self.radius_at(p[2]);
+            let spacing = (radius * SPACING).max(0.45);
+            let mut walked = 0.0;
+            while self.distance_carry + (dist - walked) >= spacing {
+                let needed = spacing - self.distance_carry;
+                walked += needed;
+                let frac = if dist > 0.0001 { walked / dist } else { 0.0 };
+                self.stamp(prev[0] + (p[0] - prev[0]) * frac, prev[1] + (p[1] - prev[1]) * frac, prev[2] + (p[2] - prev[2]) * frac);
+                self.distance_carry = 0.0;
+            }
+            self.distance_carry += dist - walked;
+            prev = p;
+        }
+    }
+
+    /// The dab's radius at `pressure` (canvas pixels), as the studio page's size is.
+    fn radius_at(&self, pressure: f32) -> f32 {
+        let factor = self.p.min_size + (1.0 - self.p.min_size) * pressure.powf(0.85);
+        (self.diameter * 0.5 * factor).max(0.5)
+    }
+
+    /// A dab at `x`, `y`, laid with `pressure`: its ink taken from the reservoir (what the canvas
+    /// and the foreground colour have made of each other so far), its bite from the paper's tooth,
+    /// and a question of what lies under it for the next.
+    fn stamp(&mut self, x: f32, y: f32, pressure: f32) {
+        let p = &self.p;
+        let radius = self.radius_at(pressure);
+        let density = p.min_density + (1.0 - p.min_density) * pressure.powf(1.15);
+        let dab_density = (p.density * density).clamp(0.0, 1.0);
+        let tip_mask_depth = if p.eraser { 0.5 } else { 0.45 };
+
+        let mut dab = Dab { x, y, diameter: radius * 2.0, opacity: self.opacity, ratio: 1.0, ..Dab::default() };
+
+        if p.eraser || self.tool == 1 {
+            // takes paint away as the studio page's eraser does: the tooth bites the same
+            dab.flow = dab_density;
+            dab.strength = p.grain * (1.0 - dab_density * tip_mask_depth);
+            self.out.push(dab);
+            self.dab_count += 1;
+            return;
+        }
+
+        // how watery the paint lays: the studio page's deposit, thinned by the dilution and held
+        // back over empty canvas by how much the bristles pick up
+        let mut deposit = dab_density * (1.0 - p.dilution * 0.82);
+        let taper = (1.0 - p.blending) + p.blending * self.canvas_alpha;
+        deposit *= taper;
+        if p.blending > 0.5 && self.canvas_alpha > 0.05 {
+            deposit = deposit.max(dab_density * 0.14 * p.blending * self.canvas_alpha);
+        }
+
+        // the colour it lays: the reservoir, in the studio page's vivid lightness-kept chroma
+        let mut mix = self.brush.map(linear_to_srgb);
+        if p.paint_mode == 1 {
+            let lum = 0.2126 * mix[0] + 0.7152 * mix[1] + 0.0722 * mix[2];
+            for c in &mut mix {
+                *c = (*c - lum).mul_add(1.12, lum).clamp(0.0, 1.0);
+            }
+        }
+
+        dab.flow = deposit.clamp(0.0, 1.0);
+        dab.flags = OWN_COLOUR;
+        dab.colour = mix;
+        dab.strength = p.grain * (1.0 - dab_density * tip_mask_depth);
+        self.out.push(dab);
+
+        // what lies under where it landed, for the reservoir before the next dabs
+        if p.blending > 0.001 {
+            self.out.push(Dab { x, y, diameter: radius * 2.0, flags: TELLS_UNDER, kind: 0, ..Dab::default() });
+        }
+        self.dab_count += 1;
+    }
+
+    /// The colours under the dabs it asked about (premultiplied, in order): the reservoir picks
+    /// up from the canvas, and holds what it has as long as the brush's persistence says.
+    pub fn told(&mut self, told: &[[f32; 4]]) {
+        let (blending, persistence) = (self.p.blending, self.p.persistence);
+        let fg = self.colour.map(srgb_to_linear);
+        for c in told {
+            let a = c[3].clamp(0.0, 1.0);
+            let canvas = if a > 0.0001 {
+                [srgb_to_linear(c[0] / a), srgb_to_linear(c[1] / a), srgb_to_linear(c[2] / a)]
+            } else {
+                fg
+            };
+            // pick up from the canvas under the bristles
+            let pickup = blending * a;
+            let picked = mix3(self.brush, canvas, pickup);
+            // and hold it only as long as the brush's persistence says
+            self.brush = mix3(fg, picked, persistence);
+            self.canvas_alpha = a;
+            self.canvas_seen = true;
+        }
+    }
+
+    /// The stroke's end: the spline's tail, laid as the studio page lets a stroke go.
+    pub fn finish(&mut self) {
+        let n = self.points.len();
+        if n >= 3 {
+            let seg = [self.points[n - 3], self.points[n - 2], self.points[n - 1], self.points[n - 1]];
+            self.segment(seg);
+        }
+    }
+}
+
+/// The colour and alpha the canvas holds under a dab's footprint, as the studio page's Step A
+/// weighs them: each pixel by the dab's own radial mask, the colour by how much paint is there.
+fn sample_under(under: &Under, cx: f32, cy: f32, radius: f32, hardness: f32) -> Option<(f32, [f32; 3])> {
+    let side = under.side as usize;
+    let half = radius.max(0.5);
+    let x0 = (cx - half).floor() as i32;
+    let y0 = (cy - half).floor() as i32;
+    let x1 = (cx + half).ceil() as i32;
+    let y1 = (cy + half).ceil() as i32;
+    let (mut sum_weight, mut sum_alpha_weight, mut colour) = (0.0_f64, 0.0_f64, [0.0_f64; 3]);
+    for py in y0..=y1 {
+        for px in x0..=x1 {
+            let (dx, dy) = (px as f32 + 0.5 - cx, py as f32 + 0.5 - cy);
+            let d2 = dx * dx + dy * dy;
+            if d2 >= half * half {
+                continue;
+            }
+            let r = d2.sqrt() / half;
+            let weight = (1.0 - smoothstep(hardness * 0.95, 1.0, r)) as f64;
+            sum_weight += weight;
+            let (ix, iy) = (px - under.x0, py - under.y0);
+            if ix < 0 || iy < 0 || ix >= side as i32 || iy >= side as i32 {
+                continue;
+            }
+            let at = (iy as usize * side + ix as usize) * 4;
+            let Some(p) = under.pixels.get(at..at + 4) else { continue };
+            let a = f64::from(p[3]) / 255.0;
+            if a > 0.0001 {
+                let aw = weight * a;
+                sum_alpha_weight += aw;
+                for (s, v) in colour.iter_mut().zip(p[..3].iter()) {
+                    *s += f64::from(*v) / 255.0 * aw;
+                }
+            }
+        }
+    }
+    if sum_alpha_weight <= 0.0001 {
+        return Some((0.0, [0.0; 3]));
+    }
+    let alpha = sum_alpha_weight / sum_weight;
+    let colour = colour.map(|c| (c / sum_alpha_weight) as f32);
+    Some((alpha as f32, colour))
+}
+
+// ---------------------------------------------------------------------------
+// How a brush looks to the app
+// ---------------------------------------------------------------------------
+
+/// How a brush of the motor looks: its tip (the hardness profile), how its dabs build up (each
+/// over the last, as the studio page's dabs do), its blend mode, whether it erases, the paper's
+/// tooth as the texture its dabs read where they land, and how big a square of its layer's
+/// colours under where it starts it wants.
+pub fn look(p: &Params) -> Vec<u8> {
+    let mut look = Record::new();
+    let mut tip = Record::new();
+    let pixels = tip_mask(p.hardness);
+    tip.word(1, TEXTURE_SIDE).word(2, TEXTURE_SIDE).field(3, &pixels);
+    look.field(1, &tip.bytes());
+    // each dab laid over the last (build 0)
+    look.byte(2, 0);
+    if p.paint_mode == 2 {
+        look.word(3, 1);
+    }
+    if p.eraser {
+        look.byte(4, 1);
+    }
+    if p.grain > 0.001 {
+        let mut texture = Record::new();
+        let grain = paper_grain();
+        // the tooth, softly: the strength takes the texture away, not the paint
+        texture.word(1, TEXTURE_SIDE).word(2, TEXTURE_SIDE).field(3, &grain).real(4, 1.0).word(5, 48);
+        look.field(5, &texture.bytes());
+    }
+    if !p.eraser && p.blending > 0.001 {
+        // the colours under where the stroke starts, for its first dab's pickup
+        look.word(11, 256);
+    }
+    look.bytes()
+}
+
+// ---------------------------------------------------------------------------
+// A .saimix file
+// ---------------------------------------------------------------------------
+
+/// The brushes a `.saimix` file holds: each section's name and its data (the same bytes a brush's
+/// `Engine/Data.bin` keeps).
+pub fn read_saimix(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let text = std::str::from_utf8(bytes).unwrap_or_default();
+    let mut brushes = Vec::new();
+    let mut name = String::new();
+    let mut section: Vec<(String, String)> = Vec::new();
+    let flush = |name: &str, section: &mut Vec<(String, String)>, brushes: &mut Vec<(String, Vec<u8>)>| {
+        if !section.is_empty() {
+            let name = if name.trim().is_empty() { "Brush".to_owned() } else { name.trim().to_owned() };
+            brushes.push((name, data_from_text(section)));
+            section.clear();
+        }
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(inner) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            flush(&name, &mut section, &mut brushes);
+            name = inner.trim().to_owned();
+        } else if let Some((key, value)) = line.split_once('=') {
+            section.push((key.trim().to_owned(), value.trim().to_owned()));
+        }
+    }
+    flush(&name, &mut section, &mut brushes);
+    brushes
+}
