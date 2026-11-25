@@ -7,6 +7,7 @@
 //! change is written back to the brush (the app's `brush.data` permission) and draws from the next
 //! stroke on.
 
+use crate::appdata::{read_data, write_data};
 use crate::motor::Params;
 
 #[cfg(target_arch = "wasm32")]
@@ -15,36 +16,6 @@ mod app {
     unsafe extern "C" {
         pub fn show_panel(at: i32, len: i32) -> i32;
         pub fn close_panel();
-        pub fn brush_data_len() -> i32;
-        pub fn read_brush_data(to: i32) -> i32;
-        pub fn write_brush_data(from: i32, len: i32) -> i32;
-    }
-}
-
-/// The brush's data, as the app keeps it for this plugin's engine; none without one to edit.
-fn read_data() -> Option<Vec<u8>> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let len = usize::try_from(unsafe { app::brush_data_len() }).ok()?;
-        let mut data = vec![0_u8; len];
-        if unsafe { app::read_brush_data(data.as_mut_ptr() as i32) } != 1 {
-            return None;
-        }
-        Some(data)
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    None
-}
-
-fn write_data(data: &[u8]) -> bool {
-    #[cfg(target_arch = "wasm32")]
-    {
-        unsafe { app::write_brush_data(data.as_ptr() as i32, data.len() as i32) == 1 }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = data;
-        false
     }
 }
 
@@ -252,6 +223,11 @@ impl Studio {
             // the path and the dab's questions
             _ => {
                 text(&mut rows, &mut self.rows, "The path, and what a dab asks of the canvas under it.");
+                text(
+                    &mut rows,
+                    &mut self.rows,
+                    "The dab's tip: pick a picture for Tip picture on the plugin's card, and the dabs paint with it.",
+                );
                 push(
                     &mut rows,
                     &mut self.rows,

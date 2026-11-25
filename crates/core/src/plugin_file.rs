@@ -1815,8 +1815,9 @@ fn code_refused(manifest: &Manifest, path: &str, data: &[u8]) -> Option<Refusal>
     let code = manifest.holds.contains(&PluginPart::Hooks) && path == MODULE;
     let (controls, actions, kinds) =
         (!manifest.controls.is_empty(), !manifest.actions.is_empty(), !manifest.kinds.is_empty());
-    (code && !plugin_run::can_act(data, &manifest.hooks, controls, actions, &manifest.permissions, kinds))
-        .then_some(Refusal::Code)
+    (code
+        && !plugin_run::can_act(data, &manifest.hooks, controls, actions, &manifest.permissions, kinds))
+    .then_some(Refusal::Code)
 }
 
 /// `bytes` read as a plugin file. Every entry is checked by what it claims before any is read,
@@ -4667,5 +4668,17 @@ pub(crate) mod tests {
         rows["brush_controls"] = json!([{ "key": "kind", "label": "Kind", "choices": ["A", "B"], "under": "a" }]);
         let package = read_package(&a_coded_file(&rows, &module)).unwrap();
         assert_eq!(package.manifest.shape.brush_under, [Some(0)]);
+    }
+}
+
+#[cfg(test)]
+mod sai_refusal_probe {
+    /// What the SAI wet mix packed file is refused as (temporary probe).
+    #[test]
+    fn probe() {
+        let bytes = crate::bundled::BUNDLED.iter().find(|(n, _)| *n == "sai-wet-mix").unwrap().1;
+        let read = super::read_package(bytes);
+        println!("read_package: {:?}", read.as_ref().err());
+        assert!(read.is_ok());
     }
 }

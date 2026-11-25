@@ -2,15 +2,47 @@
   "schema": 1,
   "id": "io.github.artcraftandroid.sai-wet-mix",
   "name": "SAI wet mix",
-  "version": "1.2.2",
-  "holds": ["hooks", "brushes"],
-  "publisher": { "name": "ProCraft" },
+  "version": "1.3.1",
+  "holds": [
+    "hooks",
+    "brushes"
+  ],
+  "publisher": {
+    "name": "ProCraft"
+  },
   "description": "Paint Tool SAI-style wet-mix brushes: linear-light mixing with a brush reservoir (blending, dilution, persistence), pressure-mapped size and density, paper tooth.",
-  "compat": { "procraft": { "interface": 14 } },
-  "permissions": ["panel", "brush.data"],
+  "compat": {
+    "procraft": {
+      "interface": 14
+    }
+  },
+  "permissions": [
+    "panel",
+    "brush.data"
+  ],
   "hooks": [],
-  "actions": [{ "key": "studio", "label": "SAI wet mix brush studio" }],
+  "actions": [
+    {
+      "key": "studio",
+      "label": "SAI wet mix brush studio"
+    }
+  ],
   "brush_engines": [
-    { "key": "sai", "label": "SAI wet mix", "accepts": ["saimix"], "studio": "studio" }
+    {
+      "key": "sai",
+      "label": "SAI wet mix",
+      "accepts": [
+        "saimix"
+      ],
+      "studio": "studio"
+    }
+  ],
+  "controls": [
+    {
+      "key": "tip",
+      "type": "file",
+      "label": "Tip picture",
+      "accepts": "picture"
+    }
   ]
 }

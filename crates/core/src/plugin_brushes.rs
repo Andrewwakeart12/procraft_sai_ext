@@ -2351,7 +2351,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("procraft-sai-motor-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let plugins = crate::Plugins::with_store(dir.to_string_lossy().into_owned());
-        assert_eq!(plugins.install(packed.to_vec()), None);
+        let taken = plugins.install(packed.to_vec());
+        if taken.is_some() {
+            panic!("install: {:?}", taken);
+        }
         let id = plugins.plugins().into_iter().find(|p| p.name == "SAI wet mix").unwrap().id;
         assert!(plugins.set_on(id, true));
         s.use_plugins(std::sync::Arc::clone(&plugins));

@@ -152,6 +152,9 @@ pub struct Params {
     pub capped: bool,
     /// Blending, dilution and persistence, each bent by the pen's pressure.
     pub curves: [Curve; 3],
+    /// The dab's tip as a picture (its grey, how much it paints: the app's straight greys, 255
+    /// painting), in place of the hardness profile — a tip the user picked. None: the profile.
+    pub tip: Option<(u32, u32, Vec<u8>)>,
 }
 
 impl Default for Params {
@@ -174,7 +177,8 @@ impl Default for Params {
             keep_wet: false,
             taps: 1,
             capped: false,
-            curves: [Curve::IDENTITY, Curve::backwards(0.0), Curve::IDENTITY],
+            tip: None,
+            curves: [Curve::backwards(0.0), Curve::backwards(0.0), Curve::IDENTITY],
         }
     }
 }
@@ -186,7 +190,7 @@ impl Params {
     pub fn read(bytes: &[u8]) -> Option<Params> {
         let after = bytes.strip_prefix(MAGIC)?;
         let (&version, after) = after.split_first()?;
-        if version > 3 {
+        if version > 4 {
             return None;
         }
         let (reals, tail_from) = match version {
@@ -228,8 +232,30 @@ impl Params {
             _ => (next_byte() != 0, next_byte().clamp(1, 3), next_byte() != 0),
         };
         let curves = match version {
-            1 => [Curve::IDENTITY, Curve::backwards(0.0), Curve::IDENTITY],
+            1 => [Curve::backwards(0.0), Curve::backwards(0.0), Curve::IDENTITY],
             _ => [Curve::read(&mut tail), Curve::read(&mut tail), Curve::read(&mut tail)],
+        };
+        let tip = if version < 4 {
+            None
+        } else {
+            let has = tail.next().unwrap_or(0) != 0;
+            if !has {
+                None
+            } else {
+                let mut word = |_i: usize| -> u32 {
+                    u32::from_le_bytes([
+                        tail.next().unwrap_or(0),
+                        tail.next().unwrap_or(0),
+                        tail.next().unwrap_or(0),
+                        tail.next().unwrap_or(0),
+                    ])
+                };
+                let (width, height) = (word(0), word(1));
+                let side = width.clamp(1, 2048) as usize;
+                let side_y = height.clamp(1, 2048) as usize;
+                let pixels = tail.take(side * side_y).collect();
+                Some((width.min(2048), height.min(2048), pixels))
+            }
         };
         Some(Params {
             size: size.max(1.0),
@@ -250,6 +276,7 @@ impl Params {
             taps,
             capped,
             curves,
+            tip,
         })
     }
 
@@ -281,6 +308,13 @@ impl Params {
         bytes.push(u8::from(self.capped));
         for curve in &self.curves {
             curve.write(&mut bytes);
+        }
+        // the tip picture, if the user picked one
+        bytes.push(u8::from(self.tip.is_some()));
+        if let Some((width, height, pixels)) = &self.tip {
+            bytes.extend_from_slice(&width.to_le_bytes());
+            bytes.extend_from_slice(&height.to_le_bytes());
+            bytes.extend_from_slice(pixels);
         }
         bytes
     }
@@ -467,6 +501,24 @@ fn mix_oklab(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     oklab_to_linear(mixed).map(|c| c.clamp(0.0, 1.0))
 }
 
+/// How much of its chroma a mix of the canvas keeps: a plain lerp pulls a mix towards grey, and
+/// pigment is not to wash out, so the mix leans a fifth past itself away from grey.
+const CHROMA_KEPT: f32 = 1.2;
+
+/// [`mix_oklab`], with the mix's chroma held up: a blend of two colours keeps more of the
+/// saturation the two brought.
+fn mix_saturated(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let mixed = mix_oklab(a, b, t);
+    let lab = linear_to_oklab(mixed);
+    let chroma = lab[1].hypot(lab[2]);
+    if chroma < 0.0001 {
+        return mixed;
+    }
+    let keep = chroma * (CHROMA_KEPT - 1.0);
+    let pushed = [lab[0], lab[1] + lab[1] / chroma * keep, lab[2] + lab[2] / chroma * keep];
+    oklab_to_linear(pushed).map(|c| c.clamp(0.0, 1.0))
+}
+
 // ---------------------------------------------------------------------------
 // The paper's tooth, and a dab's tip
 // ---------------------------------------------------------------------------
@@ -565,8 +617,6 @@ pub const OWN_COLOUR: u32 = 4;
 pub const MOVES_PAINT: u32 = 16;
 /// What it moves laid over what is there, never thinning it, rather than in its place.
 pub const LAID_OVER: u32 = 256;
-/// It picks up where it lies itself rather than where the last lay.
-pub const PICKS_HERE: u32 = 512;
 /// It picks up from elsewhere: as far from where it lies as words 20 and 21 say.
 pub const PICKS_FROM: u32 = 1024;
 /// What it picks up is blurred (word 22, 0..1) before it is laid.
@@ -770,7 +820,7 @@ impl Stroke {
                 stroke.canvas_alpha = alpha;
                 stroke.canvas_seen = true;
                 stroke.brush = if alpha > 0.0001 {
-                    mix_oklab(fg, colour.map(srgb_to_linear), stroke.p.blending * alpha)
+                    mix_saturated(fg, colour.map(srgb_to_linear), stroke.p.blending * alpha)
                 } else {
                     fg
                 };
@@ -922,10 +972,9 @@ impl Stroke {
             return;
         }
 
-        // SAI's deposit: over paint, the dilution does nothing (it is only about painting on
-        // blank canvas); over blank canvas, the dilution is the one gate, and the brush keeps
-        // laying the colour it carries for as long as the stroke goes
-        let deposit = if self.canvas_alpha > 0.0001 { dab_density } else { dab_density * (1.0 - watery) };
+        // the deposit: the dilution waters it everywhere, so a wet brush lays thin and a dry
+        // brush lays its ink
+        let deposit = dab_density * (1.0 - watery);
 
         // the colour it lays: the reservoir, in the studio page's vivid lightness-kept chroma
         let mut mix = self.brush.map(linear_to_srgb);
@@ -1075,9 +1124,9 @@ impl Stroke {
             if self.reading_alpha > 0.0001 {
                 // what the canvas and the foreground colour make together, as the blending says,
                 // mixed in OKLab
-                let target = mix_oklab(fg, self.reading, (bend * self.reading_alpha).clamp(0.0, 1.0));
+                let target = mix_saturated(fg, self.reading, (bend * self.reading_alpha).clamp(0.0, 1.0));
                 // and the brush takes that on only as fast as its persistence lets it
-                self.brush = mix_oklab(self.brush, target, (1.0 - hold).clamp(0.0, 1.0));
+                self.brush = mix_saturated(self.brush, target, (1.0 - hold).clamp(0.0, 1.0));
             }
             self.canvas_alpha = self.reading_alpha;
             self.canvas_seen = true;
@@ -1150,8 +1199,12 @@ fn sample_under(under: &Under, cx: f32, cy: f32, radius: f32, hardness: f32) -> 
 pub fn look(p: &Params) -> Vec<u8> {
     let mut look = Record::new();
     let mut tip = Record::new();
-    let pixels = tip_mask(p.hardness);
-    tip.word(1, TEXTURE_SIDE).word(2, TEXTURE_SIDE).field(3, &pixels);
+    // the tip: the user's picture where there is one, the hardness profile where there is not
+    let (tip_width, tip_height, pixels) = match &p.tip {
+        Some((width, height, pixels)) if !pixels.is_empty() => (*width, *height, pixels.clone()),
+        _ => (TEXTURE_SIDE, TEXTURE_SIDE, tip_mask(p.hardness)),
+    };
+    tip.word(1, tip_width).word(2, tip_height).field(3, &pixels);
     look.field(1, &tip.bytes());
     // each dab laid over the last, or towards the dab's ink and never past it (SAI's density
     // capping a stroke), as the brush says

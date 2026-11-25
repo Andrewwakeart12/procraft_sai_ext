@@ -12,7 +12,8 @@
 //!   persistence, the pressure-mapped size and density, the stabiliser and the spline — dab by
 //!   dab, each asking the colours under where it lands. See `motor.rs`.
 
-pub mod motor;
+pub mod appdata;
+mod motor;
 mod rec;
 mod studio;
 
@@ -33,6 +34,8 @@ struct State {
     strokes: Vec<(i32, Stroke)>,
     next_stroke: i32,
     studio: studio::Studio,
+    /// The file the app hands over, by the control's place in the manifest.
+    files: Vec<Vec<u8>>,
 }
 
 /// How many brushes it keeps read, and strokes open at once.
@@ -258,4 +261,64 @@ pub extern "C" fn procraft_action(_index: i32) -> i32 {
 pub extern "C" fn procraft_panel_event(row: i32, value: f32) -> i32 {
     with(|s| s.studio.touched(usize::try_from(row).unwrap_or(usize::MAX), value));
     0
+}
+
+/// A control's value, by its place in the manifest, as it starts and as it changes: the tip
+/// picture's file is 1 while a file is picked and 0 while none is.
+#[unsafe(no_mangle)]
+pub extern "C" fn procraft_control(index: i32, value: f32) {
+    with(|s| {
+        // (the tip's file arrives by `procraft_file`; a picked file let go here leaves the brush's
+        // tip as it was)
+        let _ = (index, value, s);
+    });
+}
+
+/// Where `len` bytes of the file of control `index` go for the next call.
+#[unsafe(no_mangle)]
+pub extern "C" fn procraft_file_buffer(index: i32, len: i32) -> i32 {
+    with(|s| {
+        let at = usize::try_from(index).unwrap_or(usize::MAX);
+        while s.files.len() <= at {
+            s.files.push(Vec::new());
+        }
+        s.files[at].clear();
+        s.files[at].resize(usize::try_from(len).unwrap_or(0), 0);
+        s.files[at].as_mut_ptr() as i32
+    })
+}
+
+/// The file of control `index`, `len` bytes (0: let go). A picture picked for the tip: decoded,
+/// its grey taken for the dab's tip, and written into the brush the studio is editing (or the
+/// brush in use, if this engine draws it).
+#[unsafe(no_mangle)]
+pub extern "C" fn procraft_file(index: i32, len: i32) -> i32 {
+    with(|s| {
+        let at = usize::try_from(index).unwrap_or(usize::MAX);
+        let Some(file) = s.files.get_mut(at) else { return 0 };
+        file.truncate(usize::try_from(len).unwrap_or(0));
+        if file.is_empty() {
+            return 0;
+        }
+        // the picture as the app decoded it: RGBA, straight, rows from the top
+        let Some((width, height, rgba)) = appdata::decode_image(file) else { return 0 };
+        let grey: Vec<u8> = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|[r, g, b, a]| {
+                let paint = u32::from(*a);
+                // its grey as it paints: the luma the picture shows, held by its alpha
+                let luma = (u32::from(*r) * 299 + u32::from(*g) * 587 + u32::from(*b) * 114) / 1000;
+                ((luma * paint + 127) / 255).min(255) as u8
+            })
+            .collect();
+        let tip = Some((width.min(2048), height.min(2048), grey));
+        let Some(mut data) = appdata::read_data() else { return 0 };
+        let Some(mut p) = Params::read(&data) else { return 0 };
+        p.tip = tip;
+        data = p.write();
+        appdata::write_data(&data);
+        0
+    })
 }
