@@ -243,8 +243,9 @@ impl Params {
         let persistence = next();
         let stabilizer = next();
         let grain = next();
-        let drag = if version >= 2 { next() } else { 0.0 };
-        let blur = if version >= 2 { next() } else { 0.0 };
+        // the first version's brushes carry none of the wet settings: they take the all-rounder's,
+        // a quarter of a drag and the blur a third, so they paint as the wet ones do
+        let (drag, blur) = if version >= 2 { (next(), next()) } else { (0.25, 0.3) };
         // the brush's own opacity, and the colour's corrections
         let (opacity, saturation, lightness) = match version {
             5 => (next().clamp(0.0, 1.0), next().clamp(0.0, 2.0), next().clamp(0.0, 1.0)),
@@ -1012,7 +1013,7 @@ impl Stroke {
     fn stamp(&mut self, x: f32, y: f32, pressure: f32) {
         let p = &self.p;
         let radius = self.radius_at(pressure);
-        let density = p.min_density + (1.0 - p.min_density) * pressure.powf(1.15);
+        let density = p.min_density + (1.0 - p.min_density) * pressure.powf(0.7);
         let dab_density = (p.density * density).clamp(0.0, 1.0);
         let tip_mask_depth = if p.eraser { 0.5 } else { 0.45 };
         // the pressure the mixing goes by, on the mean of the last few dabs: the colour of the
@@ -1101,9 +1102,10 @@ impl Stroke {
             dab.extra[0] = -dx * back;
             dab.extra[1] = -dy * back;
             dab.paint_share = (1.0 - drag).clamp(0.0, 1.0);
-            if p.blur > 0.001 {
+            let blur = p.blur * p.curves[1].eval(mix_p);
+            if blur > 0.001 {
                 dab.flags |= FILTERS;
-                dab.extra[2] = p.blur;
+                dab.extra[2] = blur;
             }
         } else {
             dab.flags = OWN_COLOUR;

@@ -229,8 +229,15 @@ impl Studio {
             choice(&mut rows, &mut self.rows, Field::Eraser, "Eraser", ["Paints", "Takes away"], usize::from(p.eraser));
         }
 
-        // SAI Wet: the mixing of the canvas, the drag, the wet between strokes
-        section(&mut rows, &mut self.rows, "SAI Wet — how the canvas mixes in, how long the brush holds it, how it drags.");
+        // SAI Wet: the mixing of the canvas, the drag, the wet between strokes. Blending is the
+        // one that says how much it mixes; its curve says how the hand's pressure turns that
+        // down — laid on softly the brush takes the canvas's colour in and carries it, pressed
+        // down it lays its own over what is there, and the mixing is less.
+        section(
+            &mut rows,
+            &mut self.rows,
+            "SAI Wet — Blending says how much it mixes; its curve says how the hand turns that down.",
+        );
         {
             percent(&mut rows, &mut self.rows, Field::Blending, "Blending", p.blending);
             percent(&mut rows, &mut self.rows, Field::Dilution, "Dilution", p.dilution);
