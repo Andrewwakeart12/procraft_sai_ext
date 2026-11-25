@@ -53,10 +53,14 @@ fn stamps_carry_the_reservoir_and_drag() {
     let told: Vec<[f32; 4]> = std::iter::repeat([1.0, 0.0, 0.0, 1.0]).take(asks).collect();
     s.out.clear();
     s.told(&told);
+    // the mixing takes the canvas's paint in a pace a dab: the dabs after the answers graduate
+    // towards the red, the last of them well into it
     s.add(&samples);
-    let purple = s.out.iter().find(|d| d.flags & TELLS_UNDER == 0).unwrap();
-    println!("after red told: {:?}", purple.colour);
-    assert!(purple.colour[0] > 0.2, "the next dabs carry the red: {:?}", purple.colour);
+    let laid: Vec<&Dab> = s.out.iter().filter(|d| d.flags & TELLS_UNDER == 0).collect();
+    let last = laid.last().unwrap();
+    println!("after red told: {:?} -> {:?}", laid.first().unwrap().colour, last.colour);
+    assert!(laid.first().unwrap().colour[0] < last.colour[0], "the mixing moves towards the red");
+    assert!(last.colour[0] > 0.2, "the last dabs carry the red: {:?}", last.colour);
 }
 
 #[test]
@@ -105,7 +109,7 @@ fn a_mix_correction_keeps_the_hue_and_the_chroma_of_its_colours() {
     p.persistence = 0.72;
     p.saturation = 1.2;
     let mut stroke = Stroke::new(p.clone(), fg, 1.0, 34.0, 0, 0, Some(under_square([60, 80, 160, 255], 64)));
-    let lab = linear_to_oklab(fg.map(srgb_to_linear));
+    let _lab = linear_to_oklab(fg.map(srgb_to_linear));
     let hue_of = |c: [f32; 3]| linear_to_oklab(c.map(srgb_to_linear))[1].atan2(linear_to_oklab(c.map(srgb_to_linear))[2]);
     let chroma_of = |c: [f32; 3]| {
         let l = linear_to_oklab(c.map(srgb_to_linear));
@@ -114,7 +118,7 @@ fn a_mix_correction_keeps_the_hue_and_the_chroma_of_its_colours() {
     let mut first_hue = None;
     for i in 0..80 {
         stroke.add(&[[100.0 + i as f32, 100.0, 0.6, 0.0, 0.0, 1.0, 0.0]]);
-        stroke.told(&[[0.24, 0.31, 0.63, 0.6]]);
+        stroke.told(&[[0.24, 0.31, 0.55, 0.6]]);
     }
     stroke.finish();
     let mut worst_hue = 0.0_f32;
@@ -136,6 +140,85 @@ fn a_mix_correction_keeps_the_hue_and_the_chroma_of_its_colours() {
     assert!(paints > 40, "the stroke laid its dabs");
     assert!(worst_hue < 0.2, "the hue walked {worst_hue:.4} rad round the wheel");
     // its chroma never passes the more saturated of the two colours it mixed, by a fifth at most
-    let canvas = [0.24_f32, 0.31, 0.63];
-    assert!(most_chroma <= chroma_of(fg).max(chroma_of(canvas)) * 1.25 + 0.01, "the chroma ran away to {most_chroma}");
+    // (the canvas's colour as it is: the readings are premultiplied, held by their alpha)
+    let canvas = [0.24_f32 / 0.6, 0.31 / 0.6, 0.55 / 0.6];
+    let most_parent = chroma_of(fg).max(chroma_of(canvas));
+    eprintln!("most chroma {most_chroma:.4}, the parents' {most_parent:.4}");
+    assert!(most_chroma <= most_parent * 1.25 + 0.01, "the chroma ran away to {most_chroma} of {most_parent}");
+}
+
+/// The guide's experiments, as the motor's own: how the brush takes the canvas's paint in, at the
+/// pace the blending asks and the persistence allows, laying its own only where the canvas is
+/// blank. (The mixing is SAI's: the pigment is replaced by the canvas's paint as the stroke goes.)
+#[test]
+fn the_mixing_is_sais() {
+    // a stroke laid over solid paint, dab by dab, its readings answered at once
+    fn stroke_over(
+        blending: f32,
+        persistence: f32,
+        dilution: f32,
+        canvas: [u8; 4],
+        dabs: usize,
+    ) -> Vec<[f32; 3]> {
+        let mut p = Params::default();
+        p.blending = blending;
+        p.persistence = persistence;
+        p.dilution = dilution;
+        let mut stroke = Stroke::new(p, [0.0, 0.0, 1.0], 1.0, 34.0, 0, 0, None);
+        let mut laid = Vec::new();
+        for i in 0..dabs {
+            stroke.add(&[[100.0 + i as f32 * 2.0, 100.0, 1.0, 0.0, 0.0, 1.0, 0.0]]);
+            // the app's answer, for the dab it asked: the canvas's paint, whole
+            stroke.told(&[[canvas[0] as f32 / 255.0, canvas[1] as f32 / 255.0, canvas[2] as f32 / 255.0, canvas[3] as f32 / 255.0]]);
+            if let Some(dab) = stroke.out.iter().rev().find(|d| d.flags & OWN_COLOUR != 0) {
+                laid.push(dab.colour);
+            }
+        }
+        laid
+    }
+    let near = |a: [f32; 3], b: [f32; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 0.08);
+
+    // blending 100: the brush's own colour never shows over paint — it lays the canvas's paint
+    let laid = stroke_over(1.0, 0.0, 0.0, [0, 255, 0, 255], 12);
+    assert!(laid.len() > 8, "the stroke laid its dabs");
+    assert!(near(laid[7], [0.0, 1.0, 0.0]), "at blending 100 the brush lays the canvas's paint: {:?}", laid[7]);
+
+    // blending 0: nothing is picked up — the brush lays its own colour over paint
+    let laid = stroke_over(0.0, 0.0, 0.0, [255, 0, 0, 255], 12);
+    assert!(near(laid[7], [0.0, 0.0, 1.0]), "at blending 0 the brush keeps its own colour: {:?}", laid[7]);
+
+    // blending 50, persistence low: the pigment turns to the canvas's paint fast
+    let laid = stroke_over(0.5, 0.1, 0.0, [255, 0, 0, 255], 12);
+    assert!(laid[7][0] > 0.8, "at a low persistence the shift is quick: {:?}", laid[7]);
+
+    // blending 50, persistence high: the picked-up paint lasts — the shift is slow, and it goes
+    // towards the canvas's colour, never back to the brush's own
+    let slow = stroke_over(0.5, 0.9, 0.0, [255, 0, 0, 255], 12);
+    assert!(slow[7][0] < 0.6, "at a high persistence the picked-up paint lasts: {:?}", slow[7]);
+    assert!(slow[11][0] >= slow[7][0], "the shift goes towards the canvas: {:?} then {:?}", slow[7], slow[11]);
+
+    // the dilution holds a brush back over blank canvas alone: over paint it lays its ink whole
+    let mut p = Params::default();
+    p.dilution = 1.0;
+    // a pen's, so the pressure the dab lays with is the sample's own
+    let mut stroke = Stroke::new(p, [0.0, 0.0, 1.0], 1.0, 34.0, 0, 1, Some(under_square([255, 0, 0, 255], 64)));
+    let mut flow = |x: f32, alpha: f32| {
+        stroke.add(&[[x, 320.0, 1.0, 0.0, 0.0, 1.0, 0.0]]);
+        stroke.told(&[[1.0, 0.0, 0.0, alpha]]);
+        stroke.out.iter().rev().find(|d| d.flags & OWN_COLOUR != 0).map(|d| d.flow).unwrap_or(-1.0)
+    };
+    // over the square (x 218..282) the canvas's alpha is whole, and the dilution holds nothing
+    // back; past it the canvas is blank, and at dilution 100 nothing lays. The hand walks out
+    // bit by bit, the app's answers coming back between its chunks, so the gate follows where
+    // the brush was a dab or two before
+    let mut flows = Vec::new();
+    for i in 0..60 {
+        let x = 250.0 + i as f32 * 3.0;
+        flows.push(flow(x, if x > 282.0 { 0.0 } else { 1.0 }));
+    }
+    let over_paint = flows[0];
+    let over_blank = *flows.last().unwrap();
+    eprintln!("over paint {over_paint:.3}, over blank {over_blank:.3}");
+    assert!(over_paint > 0.7, "over paint the dilution does nothing: {over_paint}");
+    assert!(over_blank < 0.1, "at dilution 100 the brush lays nothing over blank canvas: {over_blank}");
 }

@@ -14,25 +14,17 @@ comes with a set of its brushes (Pencil, Brush, Watercolour, Acrylic, Blender, E
   blue and red make a vivid purple that a plain linear mix would darken. The mixes keep their
   chroma: each leans a fifth past itself away from grey, so blending two colours never washes
   them out towards grey.
-- **A wet reservoir, as SAI's is.** Each brush holds a colour of its own. Where there is paint
-  under the dab, what the canvas and the foreground colour make together (`Blending` says how
-  much of each: at 100% blending the brush paints the canvas's colour alone, at 0% its own) is
-  what the brush leans towards, and `Persistence` is the pace it takes that on — the higher it
-  is, the longer the brush's colour resists shifting. Over blank canvas neither blending nor
-  persistence act: the brush keeps its load and lays it for as long as the stroke goes, so a
-  colour mixed at an edge follows the brush out of it. What a dab reads of the canvas is the
-  canvas as it was before the dab laid over it: the dab's own paint is taken back out of what is
-  told, so a stroke dragging over its own work keeps mixing with what lies under it.
-- **Pressure maps the mixing.** `Blending`, `Dilution` and `Persistence` each go through a pressure
-  curve of the brush's own. The blending's leans back the way a brush on a painted canvas does: a
-  light touch takes the canvas's colour in and carries it, a firm one lays its own over what is
-  there and the mixing is less — never nothing, so the brush mixes at any pressure. The dilution's
-  falls to nothing at a firm hand (a light touch washes, a firm one lays), and the persistence's
-  is level. The curves are points from 0 to 1 across and up, kept with the brush, and the studio
-  draws and edits each as the brush studio's pressure curves are.
-- **Dilution.** It waters the deposit everywhere: 0 lays the brush's full ink, 100 lays hardly
-  anything at all, over paint as over blank canvas — a watery brush lays thin and wet, a dry one
-  lays its ink, and a dragging one carries what it crosses but lays less of it the wetter it is.
+- **A wet reservoir, as SAI's is.** The brush carries a paint of its own — its colour where the
+  stroke starts. Where there is paint under the dab, the canvas's paint is taken into the brush:
+  its own pigment is replaced by what the canvas holds there, at the pace the **Blending** asks
+  and the **Persistence** allows — blending 100 lays the canvas's colour alone, blending 0 lays
+  its own, and the higher the persistence the longer what it picked up lasts before it shifts.
+  The mixing is immediate, dab by dab: the colour follows the hand. Over blank canvas nothing is
+  picked up, so the brush keeps its load and lays it for as long as the stroke goes, so a colour
+  mixed at an edge follows the brush out of it.
+- **Dilution, as SAI's is.** It holds a brush back over blank canvas alone: 0 lays the brush's
+  full ink there, 100 lays nothing at all on it — and over paint it does nothing, the brush lays
+  its ink whole whatever it says.
 - **Pressure.** A pen's pressure maps the dab's size by `min_size + (1 − min_size) · p^0.85` and
   its ink by `min_density + (1 − min_density) · p^1.15`. A finger's or a mouse's has none, so one
   is made of how fast the hand goes (slow presses full, fast strokes taper thinner), as the studio
@@ -115,9 +107,10 @@ paint_mode = normal ; normal, vivid or multiply
 eraser = 0          ; 1 to take paint away
 ```
 
-The three pressure curves are keys of their own, points `across:up` from 0 to 1, comma apart: the
-pressure at which the brush does the least of its washing comes first. Each is empty unless the
-file says:
+The three pressure curves are keys of their own, points `across:up` from 0 to 1, comma apart.
+SAI keeps them level — the mixing follows the brush over the paint, not the hand's pressure — and
+a brush that says nothing of them takes them level; a curve the user draws in the studio bends
+any of them:
 
 ```text
 blending_curve = 0:0.4, 0.5:0.8, 1:1.0
@@ -126,8 +119,8 @@ persistence_curve = 0:0.5, 1:1.0
 ```
 
 A brush's data (`Engine/Data.bin` of its folder in a set, or what an import made) is the same
-numbers packed: `SAIMIX`, a version byte (3), the twelve reals little-endian, then the paint mode,
-the eraser, keep wet, taps and capped, bytes, then the three curves, each its count and its
+numbers packed: `SAIMIX`, a version byte (5), the fifteen reals little-endian, then the paint
+mode, the eraser, keep wet, taps and capped, bytes, then the three curves, each its count and its
 points, a byte across and a byte up a point. Version 1's and 2's brushes read with none of the
 newer settings, as they always drew.
 

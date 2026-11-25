@@ -44,10 +44,9 @@ impl Curve {
     }
 
     /// A curve that leans backwards: full at a light pen, falling to `end` at a heavy one (a wet
-    /// brush's dilution does this: a light touch washes, a heavy one lays). The blending leans
-    /// back the way a brush on a painted canvas does: laid on softly it takes the canvas's colour
-    /// in and carries it, pressed down it lays its own over what is there, and the mixing is
-    /// less — but never nothing, so the brush mixes at any pressure.
+    /// brush's dilution does this: a light touch washes, a heavy one lays). SAI keeps them level
+    /// — the mixing follows the brush over the paint, not the hand's pressure — and a curve the
+    /// user draws can bend any of them.
     pub fn backwards(end: f32) -> Curve {
         Curve { points: vec![(0.0, 1.0), (1.0, end.clamp(0.0, 1.0))] }
     }
@@ -201,7 +200,7 @@ impl Default for Params {
             saturation: 1.2,
             lightness: 0.0,
             tip: None,
-            curves: [Curve::backwards(0.3), Curve::backwards(0.0), Curve::flat()],
+            curves: [Curve::flat(), Curve::flat(), Curve::flat()],
         }
     }
 }
@@ -261,7 +260,7 @@ impl Params {
             _ => (next_byte() != 0, next_byte().clamp(1, 3), next_byte() != 0),
         };
         let curves = match version {
-            1 => [Curve::backwards(0.3), Curve::backwards(0.0), Curve::flat()],
+            1 => [Curve::flat(), Curve::flat(), Curve::flat()],
             _ => [Curve::read(&mut tail), Curve::read(&mut tail), Curve::read(&mut tail)],
         };
         let tip = if version < 4 {
@@ -551,26 +550,24 @@ fn mix_oklab(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 /// pigment is not to wash out, so the mix leans a fifth past itself away from grey.
 /// [`mix_oklab`], with the mix's chroma held up: a blend of two colours keeps more of the
 /// saturation the two brought.
-fn mix_saturated(a: [f32; 3], b: [f32; 3], t: f32, keep: f32) -> [f32; 3] {
+fn mix_saturated(a: [f32; 3], b: [f32; 3], t: f32, keep: f32, most: f32) -> [f32; 3] {
     let mixed = mix_oklab(a, b, t);
-    // the correction leans on a real mix of two colours: a colour alone has nothing to correct,
-    // and a mix already as far as the more saturated of its two needs no more (a correction
-    // applied again and again to what it corrected is what walked a quiet blue round the wheel)
-    if t <= 0.0001 || t >= 0.9999 || keep <= 1.0 {
-        return mixed;
-    }
     let lab = linear_to_oklab(mixed);
     let chroma = lab[1].hypot(lab[2]);
     if chroma < 0.0001 {
         return mixed;
     }
-    let (a_lab, b_lab) = (linear_to_oklab(a), linear_to_oklab(b));
-    let most = a_lab[1].hypot(a_lab[2]).max(b_lab[1].hypot(b_lab[2]));
-    let mut want = chroma * keep.clamp(1.0, 4.0);
-    if want > most {
-        want = most;
-    }
-    if want <= chroma {
+    // the correction leans on a real mix of two colours: a colour alone has nothing to push, and
+    // a mix already as far as its two colours need no more (a correction applied again and again
+    // to what it corrected is what walked a quiet blue round the wheel). The cap holds all the
+    // same: a mix cut to the gamut by the channels can swing past its colours' chroma, and the
+    // push brings it back to them either way, up or down.
+    let mut want = if t > 0.0001 && t < 0.9999 && keep > 1.0 {
+        (chroma * keep.clamp(1.0, 4.0)).min(most)
+    } else {
+        chroma.min(most)
+    };
+    if (want - chroma).abs() < 0.0001 {
         return mixed;
     }
     // the push keeps the hue: the chroma grows along the direction it already had, held to what
@@ -775,8 +772,10 @@ pub struct Stroke {
     pointer: u8,
     /// The brush's size now (canvas pixels of diameter), as the size slider asks.
     diameter: f32,
-    /// The wet reservoir, in linear light, mixed in OKLab.
-    // (host tests read it) 
+    /// The paint the brush carries, in linear light, mixed in OKLab: its own colour where it
+    /// started, and the canvas's paint taken in as it went, at the pace the blending and the
+    /// persistence say.
+    // (host tests read it)
     pub brush: [f32; 3],
     /// How much paint lay under the dabs it last asked about (0 where none), and whether any
     /// reading has come yet (the first dab's, from the square under where the stroke starts).
@@ -802,10 +801,6 @@ pub struct Stroke {
     mix_pressure: f32,
     mix_pressure2: f32,
     /// What the canvas under the stroke reads, on the mean of the last few dabs: its colour
-    /// (linear light) and how much paint is there. The reading eases, so neither the mixing nor
-    /// the deposit swings dab to dab.
-    reading: [f32; 3],
-    reading_alpha: f32,
     /// Where the stroke last laid a dab, for the taps that ask its two sides.
     last_dab: [f32; 2],
     /// How much of a disc the dab's tip covers on the mean, by the weighing the app reads with:
@@ -873,8 +868,6 @@ impl Stroke {
             mix_pressure: 1.0,
             mix_pressure2: 1.0,
             last_dab: [0.0; 2],
-            reading: [0.0; 3],
-            reading_alpha: 0.0,
             mask_mean: 0.85,
             last_holding: 0.72,
             asking: Vec::new(),
@@ -887,20 +880,17 @@ impl Stroke {
         // the studio page weighs what lies under a dab's footprint. The paint of the strokes
         // before mixes in whole while it is still wet (the brush says it stays wet between
         // strokes); dried, only a little of it does.
-        if let (false, true) = (stroke.p.eraser, stroke.p.blending > 0.001)
+        if !stroke.p.eraser
             && let Some(under) = under
         {
-            let wet = if stroke.p.keep_wet { 1.0 } else { 0.35 };
+            // how much paint lies under where the stroke starts, for the dilution's gate (SAI's
+            // dilution holds a brush back over blank canvas alone); the mixing itself takes the
+            // canvas's paint in dab by dab, as the answers come
             let radius = (stroke.diameter * 0.5).min(under.side as f32 * 0.5 - 2.0).max(0.5);
             let (cx, cy) = (under.x0 as f32 + under.side as f32 * 0.5, under.y0 as f32 + under.side as f32 * 0.5);
-            if let Some((alpha, colour)) = sample_under(&under, cx, cy, radius, stroke.p.hardness) {
+            if let Some((alpha, _)) = sample_under(&under, cx, cy, radius, stroke.p.hardness) {
                 stroke.canvas_alpha = alpha;
                 stroke.canvas_seen = true;
-                stroke.brush = if alpha > 0.0001 {
-                    mix_saturated(fg, colour.map(srgb_to_linear), stroke.p.blending * alpha * wet, stroke.p.saturation)
-                } else {
-                    fg
-                };
             }
         }
         stroke
@@ -1049,10 +1039,11 @@ impl Stroke {
             return;
         }
 
-        // the deposit: the dilution waters it everywhere, so a wet brush lays thin and a dry
-        // brush lays its ink; the brush's own opacity holds it down besides (the app's smudge
-        // path reads the flow, not a dab's opacity, so this is where the brush's own goes)
-        let deposit = dab_density * (1.0 - watery) * p.opacity;
+        // the deposit, as SAI's dilution works: it holds the brush back over blank canvas alone
+        // (full there is no paint under it, gone it lays nothing there), and over paint it lays
+        // its ink whole; the brush's own opacity holds it down besides (the app's smudge path
+        // reads the flow, not a dab's opacity, so this is where the brush's own goes)
+        let deposit = dab_density * (1.0 - watery * (1.0 - self.canvas_alpha)) * p.opacity;
 
         // the colour it lays: the reservoir, its lightness kept to the brush's own as far as the
         // brush says, then the studio page's vivid lightness-kept chroma
@@ -1102,7 +1093,7 @@ impl Stroke {
             dab.extra[0] = -dx * back;
             dab.extra[1] = -dy * back;
             dab.paint_share = (1.0 - drag).clamp(0.0, 1.0);
-            let blur = p.blur * p.curves[1].eval(mix_p);
+            let blur = p.blur;
             if blur > 0.001 {
                 dab.flags |= FILTERS;
                 dab.extra[2] = blur;
@@ -1167,7 +1158,6 @@ impl Stroke {
     /// foreground colour makes, as far as the brush's blending says, at the pace its persistence
     /// allows; over blank canvas neither acts, and the brush keeps its load, as SAI's does.
     pub fn told(&mut self, told: &[[f32; 4]]) {
-        let fg = self.colour.map(srgb_to_linear);
         for c in told {
             let Some(asking) = self.asking.first_mut() else { break };
             asking.told.push(*c);
@@ -1198,41 +1188,41 @@ impl Stroke {
                 }
             }
             let alpha = if weight > 0.0 { (alpha_weight / weight) as f32 } else { 0.0 };
+            // SAI's mixing: over paint the brush takes the canvas's paint in, its own pigment
+            // replaced by it at the pace the blending asks and the persistence allows — the
+            // brush's colour becomes what it picked up and carries, and only over blank canvas
+            // does its own colour lay, as the dilution lets it. The reading is taken as it is,
+            // dab by dab: the colour follows the hand.
             if alpha_weight > 0.0001 {
                 let canvas: [f32; 3] = colour.map(|c| (c / alpha_weight) as f32);
-                if self.reading_alpha <= 0.0001 {
-                    // the first reading of paint under the stroke is taken whole: the brush is
-                    // not to spend its first dabs washing the mix back towards its own colour
-                    self.reading = canvas;
-                    self.reading_alpha = alpha;
-                } else {
-                    self.reading_alpha += (alpha - self.reading_alpha) * 0.5;
-                    for (r, c) in self.reading.iter_mut().zip(canvas) {
-                        *r += (c - *r) * 0.5;
+
+                let rate = (bend * (1.0 - hold)).clamp(0.0, 1.0);
+                if rate > 0.0001 {
+                    // how far the mixes may lean from grey: no further than the more saturated
+                    // of the two colours the brush holds — its own, and the canvas's here
+                    // (the canvas is already in linear light; only the brush's own colour, as
+                    // the app hands it, goes through the transfer)
+                    let own = self.colour.map(srgb_to_linear);
+                    let chroma = |c: [f32; 3]| {
+                        let lab = linear_to_oklab(c);
+                        lab[1].hypot(lab[2])
+                    };
+                    let most = chroma(own).max(chroma(canvas));
+                    let taken = mix_saturated(self.brush, canvas, rate, self.p.saturation, most);
+                    self.pending.push_back((taken, 1.0));
+                    // a batch far longer than the dabs lay one a dab: take the oldest on at once,
+                    // so the queue never lags the stroke whole
+                    while self.pending.len() > 32 {
+                        if let Some((taken, _)) = self.pending.pop_front() {
+                            self.brush = taken;
+                        }
                     }
                 }
+                self.canvas_alpha = alpha;
             } else {
-                // over blank canvas the reading fades, so the brush is found over paint again
-                // without a jump
-                self.reading_alpha += (alpha - self.reading_alpha) * 0.25;
+                // over blank canvas nothing is picked up: the brush keeps its load
+                self.canvas_alpha = 0.0;
             }
-            // over blank canvas, blending and persistence do nothing: the brush keeps its load,
-            // laying it as the dilution lets it, for as long as the stroke goes
-            if self.reading_alpha > 0.0001 {
-                // what the canvas and the foreground colour make together, as the blending says,
-                // mixed in OKLab — held for the next dab to take on, one step of the persistence
-                let target =
-                    mix_saturated(fg, self.reading, (bend * self.reading_alpha).clamp(0.0, 1.0), self.p.saturation);
-                self.pending.push_back((target, (1.0 - hold).clamp(0.0, 1.0)));
-                // a batch far longer than the dabs lay one a dab: take the oldest on at once, so
-                // the queue never lags the stroke whole
-                while self.pending.len() > 32 {
-                    if let Some((target, step)) = self.pending.pop_front() {
-                        self.brush = mix_oklab(self.brush, target, step);
-                    }
-                }
-            }
-            self.canvas_alpha = self.reading_alpha;
             self.canvas_seen = true;
         }
     }

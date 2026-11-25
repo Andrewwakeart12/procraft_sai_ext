@@ -3163,14 +3163,8 @@ pub(crate) mod tests {
         Some(&[("0.0", "1.0"), ("1.0", "0.0")])
     }
 
-    /// A brush's blending, the way a brush works on a painted canvas: laid on softly it takes the
-    /// canvas's colour in and carries it, pressed down it lays its own over what is there and the
-    /// mixing is less — never nothing, so it mixes at any pressure.
-    fn sai_lean_curve() -> Option<&'static [(&'static str, &'static str)]> {
-        Some(&[("0.0", "1.0"), ("1.0", "0.3")])
-    }
-
-    /// A brush's persistence, level: it holds what it has whatever the pen says.
+    /// A brush's level curve: SAI's blending, dilution and persistence follow the brush over the
+    /// paint, not the hand's pressure, and a curve the user draws in the studio bends any of them.
     fn sai_flat_curve() -> Option<&'static [(&'static str, &'static str)]> {
         Some(&[("0.0", "1.0"), ("1.0", "1.0")])
     }
@@ -3203,45 +3197,45 @@ pub(crate) mod tests {
         };
         let none: Option<&[(&str, &str)]> = None;
         let wet = sai_wet_curve();
-        let lean = sai_lean_curve();
         let flat = sai_flat_curve();
         vec![
             brush(
                 "Pencil",
                 8.0,
-                sai_data(8.0, 0.25, 0.92, 0.20, 0.82, 0.12, 0.05, 0.20, 3.0, 0.42, 0, false, 0.0, 0.0, false, 1, true, [lean, wet, flat]),
+                sai_data(8.0, 0.25, 0.92, 0.20, 0.82, 0.12, 0.05, 0.20, 3.0, 0.42, 0, false, 0.0, 0.0, false, 1, true, [flat, flat, flat]),
             ),
             // the studio page's all-rounder, as SAI's Brush is set: blending half, no dilution
             // (full ink), persistence half, and the blur a third
             brush(
                 "Brush",
                 34.0,
-                sai_data(34.0, 0.15, 0.78, 0.10, 0.45, 0.50, 0.0, 0.50, 4.0, 0.18, 0, false, 0.25, 0.30, true, 3, false, [lean, none, flat]),
+                sai_data(34.0, 0.15, 0.78, 0.10, 0.45, 0.50, 0.0, 0.50, 4.0, 0.18, 0, false, 0.25, 0.30, true, 3, false, [flat, flat, flat]),
             ),
+            // as SAI 2's watercolour brush is set: blending 39, dilution 61, persistence 57
             brush(
                 "Watercolour",
                 46.0,
-                sai_data(46.0, 0.20, 0.52, 0.05, 0.25, 0.82, 0.68, 0.85, 5.0, 0.28, 0, false, 0.40, 0.12, true, 3, true, [lean, wet, flat]),
+                sai_data(46.0, 0.20, 0.64, 0.05, 0.25, 0.39, 0.61, 0.57, 5.0, 0.28, 0, false, 0.40, 0.12, true, 3, true, [flat, flat, flat]),
             ),
             brush(
                 "Acrylic",
                 38.0,
-                sai_data(38.0, 0.30, 0.95, 0.35, 0.75, 0.42, 0.12, 0.55, 3.0, 0.24, 1, false, 0.08, 0.0, true, 1, true, [lean, none, flat]),
+                sai_data(38.0, 0.30, 0.95, 0.35, 0.75, 0.42, 0.12, 0.55, 3.0, 0.24, 1, false, 0.08, 0.0, true, 1, true, [flat, flat, flat]),
             ),
             brush(
                 "Blender",
                 48.0,
-                sai_data(48.0, 0.25, 0.45, 0.10, 0.12, 0.98, 0.94, 0.94, 6.0, 0.06, 0, false, 0.85, 0.30, true, 3, true, [lean, wet, flat]),
+                sai_data(48.0, 0.25, 0.45, 0.10, 0.12, 0.98, 0.94, 0.94, 6.0, 0.06, 0, false, 0.85, 0.30, true, 3, true, [flat, flat, flat]),
             ),
             brush(
                 "Water",
                 50.0,
-                sai_data(50.0, 0.20, 0.35, 0.05, 0.12, 0.90, 0.85, 0.90, 5.0, 0.10, 0, false, 0.90, 0.45, true, 3, true, [lean, wet, flat]),
+                sai_data(50.0, 0.20, 0.35, 0.05, 0.12, 0.90, 0.85, 0.90, 5.0, 0.10, 0, false, 0.90, 0.45, true, 3, true, [flat, flat, flat]),
             ),
             brush(
                 "Gradient",
                 40.0,
-                sai_data(40.0, 0.25, 0.70, 0.10, 0.30, 0.55, 0.50, 0.97, 5.0, 0.08, 0, false, 0.15, 0.08, true, 3, true, [lean, wet, flat]),
+                sai_data(40.0, 0.25, 0.70, 0.10, 0.30, 0.55, 0.50, 0.97, 5.0, 0.08, 0, false, 0.15, 0.08, true, 3, true, [flat, flat, flat]),
             ),
             brush(
                 "Eraser",
