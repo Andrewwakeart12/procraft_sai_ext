@@ -1052,12 +1052,23 @@ impl Stroke {
                 }
             }
             let alpha = if weight > 0.0 { (alpha_weight / weight) as f32 } else { 0.0 };
-            self.reading_alpha += (alpha - self.reading_alpha) * 0.5;
             if alpha_weight > 0.0001 {
                 let canvas: [f32; 3] = colour.map(|c| (c / alpha_weight) as f32);
-                for (r, c) in self.reading.iter_mut().zip(canvas) {
-                    *r += (c - *r) * 0.5;
+                if self.reading_alpha <= 0.0001 {
+                    // the first reading of paint under the stroke is taken whole: the brush is
+                    // not to spend its first dabs washing the mix back towards its own colour
+                    self.reading = canvas;
+                    self.reading_alpha = alpha;
+                } else {
+                    self.reading_alpha += (alpha - self.reading_alpha) * 0.5;
+                    for (r, c) in self.reading.iter_mut().zip(canvas) {
+                        *r += (c - *r) * 0.5;
+                    }
                 }
+            } else {
+                // over blank canvas the reading fades, so the brush is found over paint again
+                // without a jump
+                self.reading_alpha += (alpha - self.reading_alpha) * 0.25;
             }
             // over blank canvas, blending and persistence do nothing: the brush keeps its load,
             // laying it as the dilution lets it, for as long as the stroke goes

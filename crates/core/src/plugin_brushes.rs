@@ -2535,6 +2535,10 @@ mod tests {
         }
         eprintln!("reach {reach}, worst neighbour jump {worst}");
         assert!(worst <= (reach / 3).max(6), "stripes: the neighbours jump {worst} of a reach {reach}");
+        // and the stroke mixes: its middle over the red band is not the blue it paints with alone
+        let mid = crate::tests::pixel(&s, 200, 115);
+        eprintln!("the stroke's middle over red: {mid:?}");
+        assert!(mid[0] > 40, "the stroke picked the red up: {mid:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

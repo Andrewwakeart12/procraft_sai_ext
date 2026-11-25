@@ -32,7 +32,7 @@ fn initial_pickup_mixes_the_canvas() {
         s.told(&vec![[1.0, 0.0, 0.0, 1.0]; asks]);
     }
     println!("after red: {:?}", s.brush);
-    assert!(s.brush[0] > 0.1, "red picked up over a few dabs: {:?}", s.brush);
+    assert!(s.brush[0] > 0.2, "red picked up from the first dabs: {:?}", s.brush);
     assert!(s.brush[2] > 0.2, "blue kept: {:?}", s.brush);
 }
 
