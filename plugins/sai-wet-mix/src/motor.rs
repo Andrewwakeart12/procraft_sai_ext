@@ -33,15 +33,21 @@ pub struct Curve {
 }
 
 impl Curve {
+    /// A point's place as text, held to two places so the panel's JSON stays short.
+    pub fn point_text(v: f32) -> String {
+        format!("{:.2}", v.clamp(0.0, 1.0))
+    }
+
     /// A curve that stands at one: the setting does not follow the pressure at all.
     pub fn flat() -> Curve {
         Curve { points: vec![(0.0, 1.0), (1.0, 1.0)] }
     }
 
     /// A curve that leans backwards: full at a light pen, falling to `end` at a heavy one (a wet
-    /// brush's dilution does this: a light touch washes, a heavy one lays). The blending keeps
-    /// level, as SAI's does: a brush mixes in the canvas whatever the pen says, and the hand's
-    /// lighter or heavier touch works through the dilution and the drag instead.
+    /// brush's dilution does this: a light touch washes, a heavy one lays). The blending leans
+    /// back the way a brush on a painted canvas does: laid on softly it takes the canvas's colour
+    /// in and carries it, pressed down it lays its own over what is there, and the mixing is
+    /// less — but never nothing, so the brush mixes at any pressure.
     pub fn backwards(end: f32) -> Curve {
         Curve { points: vec![(0.0, 1.0), (1.0, end.clamp(0.0, 1.0))] }
     }
@@ -77,7 +83,7 @@ impl Curve {
     }
 
     /// The curve's points, held to 0..1 across and up, rising across, at most 16 of them.
-    fn tidy(mut points: Vec<(f32, f32)>) -> Curve {
+    pub fn tidy(mut points: Vec<(f32, f32)>) -> Curve {
         points.retain(|(x, y)| x.is_finite() && y.is_finite());
         points.sort_by(|a, b| a.0.total_cmp(&b.0));
         points.dedup_by(|a, b| (a.0 - b.0).abs() < 0.001);
@@ -195,7 +201,7 @@ impl Default for Params {
             saturation: 1.2,
             lightness: 0.0,
             tip: None,
-            curves: [Curve::flat(), Curve::backwards(0.0), Curve::flat()],
+            curves: [Curve::backwards(0.3), Curve::backwards(0.0), Curve::flat()],
         }
     }
 }
@@ -254,7 +260,7 @@ impl Params {
             _ => (next_byte() != 0, next_byte().clamp(1, 3), next_byte() != 0),
         };
         let curves = match version {
-            1 => [Curve::flat(), Curve::backwards(0.0), Curve::flat()],
+            1 => [Curve::backwards(0.3), Curve::backwards(0.0), Curve::flat()],
             _ => [Curve::read(&mut tail), Curve::read(&mut tail), Curve::read(&mut tail)],
         };
         let tip = if version < 4 {
@@ -808,6 +814,11 @@ pub struct Stroke {
     last_holding: f32,
     /// The questions it has asked and not had answered yet.
     asking: Vec<Asking>,
+    /// The answers, taken on one a dab: what the canvas held where each asked, and how far the
+    /// brush takes it on. The answers come back in batches (the app tells them between its
+    /// chunks of samples), and taken on all at once the brush's colour jumps in blocks along the
+    /// stroke — taken on one a dab it follows the canvas as a gradient.
+    pending: std::collections::VecDeque<([f32; 3], f32)>,
     /// What it has laid for the app, and what it still wants told.
     pub out: Vec<Dab>,
 }
@@ -866,6 +877,7 @@ impl Stroke {
             mask_mean: 0.85,
             last_holding: 0.72,
             asking: Vec::new(),
+            pending: std::collections::VecDeque::new(),
             out: Vec::new(),
         };
         stroke.mask_mean = mask_mean_of(stroke.p.hardness);
@@ -1072,6 +1084,10 @@ impl Stroke {
             // crossed, and what it lays mixes its own colour in by how much it drags. What it
             // lays of it is still the deposit: the dilution waters even a dragging brush.
             let drag = p.drag * p.curves[0].eval(mix_p);
+            // what a dragging brush lays of it is its deposit, held at least to its drag: a wet
+            // brush lays little of its own, but what it drags of the canvas's paint is laid as
+            // the drag says, so a light hand's carry shows
+            dab.flow = deposit.max(drag).clamp(0.0, 1.0);
             dab.flags = OWN_COLOUR | MOVES_PAINT | PICKS_FROM | PICKS_BEFORE | LAID_OVER;
             let back = radius * (1.0 + p.drag);
             let (dx, dy) = match self.points.len() {
@@ -1099,6 +1115,12 @@ impl Stroke {
         }
         self.out.push(dab);
         self.last_dab = [x, y];
+
+        // what the canvas held where an earlier dab asked, taken on now, one step a dab: the
+        // brush's colour follows the canvas as a gradient, not in the blocks a batch would make
+        if let Some((target, step)) = self.pending.pop_front() {
+            self.brush = mix_oklab(self.brush, target, step);
+        }
 
         // what lies under where it landed, for the reservoir before the next dabs: its middle, and
         // where the brush asks, its two sides along the stroke, so a stroke crossing a colour's
@@ -1196,11 +1218,17 @@ impl Stroke {
             // laying it as the dilution lets it, for as long as the stroke goes
             if self.reading_alpha > 0.0001 {
                 // what the canvas and the foreground colour make together, as the blending says,
-                // mixed in OKLab
-                let target = mix_saturated(fg, self.reading, (bend * self.reading_alpha).clamp(0.0, 1.0), self.p.saturation);
-                // and the brush takes that on only as fast as its persistence lets it — plainly,
-                // for the mix was corrected once already
-                self.brush = mix_oklab(self.brush, target, (1.0 - hold).clamp(0.0, 1.0));
+                // mixed in OKLab — held for the next dab to take on, one step of the persistence
+                let target =
+                    mix_saturated(fg, self.reading, (bend * self.reading_alpha).clamp(0.0, 1.0), self.p.saturation);
+                self.pending.push_back((target, (1.0 - hold).clamp(0.0, 1.0)));
+                // a batch far longer than the dabs lay one a dab: take the oldest on at once, so
+                // the queue never lags the stroke whole
+                while self.pending.len() > 32 {
+                    if let Some((target, step)) = self.pending.pop_front() {
+                        self.brush = mix_oklab(self.brush, target, step);
+                    }
+                }
             }
             self.canvas_alpha = self.reading_alpha;
             self.canvas_seen = true;

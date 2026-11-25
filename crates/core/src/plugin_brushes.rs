@@ -2368,12 +2368,14 @@ mod tests {
         // a brush of the motor's across a red band in blue: where it lays, what it found and what
         // it carries have made a third colour. The Pencil (which mixes pigment alone, faintly)
         // first, then the wet ones, which drag too; the band repainted for each.
+        // the blending's lean holds a firm hand to a share of the brush's blending, so the red
+        // each picks up reads a share of the band's red, not the whole of it
         for (index, name, red_at_least, blue_at_least) in [
-            (0usize, "Pencil", 10, 200),
-            (1, "Brush", 70, 60),
-            (2, "Watercolour", 100, 30),
-            (4, "Blender", 150, 0),
-            (5, "Water", 150, 0),
+            (0usize, "Pencil", 20, 200),
+            (1, "Brush", 10, 60),
+            (2, "Watercolour", 30, 30),
+            (4, "Blender", 40, 0),
+            (5, "Water", 40, 0),
         ] {
             // the band painted by a plain mixer, whichever brush the last iteration left chosen
             assert!(s.select_brush(set, 0), "Pencil for the band");
@@ -2390,6 +2392,9 @@ mod tests {
             s.wait_for_look();
             s.set_brush_size(0.5);
             s.set_color(0.0, 0.0, 1.0);
+            // at a firm hand the dabs lay opaque, so the pixel reads the reservoir: what the
+            // brush took in of the band, which the blending's lean holds to a share at a firm
+            // hand, as the canvas's model says
             let across: Vec<PenSample> =
                 (0..=60).map(|i| crate::tests::sample(100.0 + i as f32 * 4.0, 200.0, f64::from(i) * 8.0)).collect();
             s.stroke_begin(PointerKind::Stylus, across[..1].to_vec());
@@ -2422,8 +2427,14 @@ mod tests {
         s.wait_for_look();
         s.set_brush_size(0.5);
         s.set_color(0.0, 0.0, 1.0);
-        let down: Vec<PenSample> =
-            (0..=50).map(|i| crate::tests::sample(200.0, 190.0 + i as f32 * 3.0, f64::from(i) * 8.0)).collect();
+        // a light hand: the drag is where a brush laid on softly carries what it found
+        let down: Vec<PenSample> = (0..=50)
+            .map(|i| {
+                let mut smp = crate::tests::sample(200.0, 190.0 + i as f32 * 3.0, f64::from(i) * 8.0);
+                smp.pressure = 0.35;
+                smp
+            })
+            .collect();
         s.stroke_begin(PointerKind::Stylus, down[..1].to_vec());
         for some in down[1..].chunks(8) {
             s.stroke_add(some.to_vec());

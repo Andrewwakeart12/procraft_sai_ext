@@ -928,6 +928,22 @@ private fun PluginStudioRows(vm: CanvasViewModel) {
                     }
                 }
             }
+            // a pressure curve, drawn and edited as the studio's own are
+            is PanelRow.Curve -> {
+                Text(row.label, color = StudioDim, fontSize = 17.sp, maxLines = 1, softWrap = false, modifier = Modifier.padding(start = 8.dp, top = 8.dp))
+                val points = remember(row) { row.points.chunked(2).filter { it.size == 2 }.map { Offset(it[0], it[1]) } }
+                PressureCurve(
+                    points,
+                    edge = StudioCurveEdge,
+                    fill = StudioCurveFill,
+                    corner = 8.dp,
+                    line = StudioCurveLine,
+                    lineWidth = 1.dp,
+                    handle = 5.5.dp to 3.5.dp,
+                    onChange = { ps -> vm.panelCurveTouched(i, ps.flatMap { listOf(it.x, it.y) }) },
+                )
+                Spacer(Modifier.height(6.dp))
+            }
             // the row that puts the brush back as the studio found it
             is PanelRow.Button -> Row(
                 Modifier.fillMaxWidth().height(44.dp).clip(RoundedCornerShape(22.dp)).background(StudioList).tap { vm.touchPluginPanel(i, 1f) },

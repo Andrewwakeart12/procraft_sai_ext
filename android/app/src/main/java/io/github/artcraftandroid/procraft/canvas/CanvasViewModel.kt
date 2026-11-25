@@ -903,6 +903,22 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** A curve row [row] of the plugin's panel touched with its whole [points] (x and y flat): told to the plugin off the main thread, and the panel shown as it answers (or closed). */
+    fun panelCurveTouched(row: Int, points: List<Float>) {
+        val s = session ?: return
+        viewModelScope.launch {
+            withContext(Dispatchers.Default) { plugins.panelCurveTouched(row.toUInt(), points, s) }
+            pluginPanel = plugins.panel()
+            keepPluginControls(plugins.takeControlsSet())
+            followPluginBrush(s)
+            s.takeFailure()?.let { showNotice(it) }
+            readPlugins()
+            // a plugin's studio changed a brush: read again and kept
+            if (s.takeBrushesChanged()) libraryChanged()
+            refresh()
+        }
+    }
+
     fun closePluginPanel() {
         plugins.closePanel()
         pluginPanel = null

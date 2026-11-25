@@ -29,6 +29,8 @@ use rec::{fields, f32_of, f32s, u32_of, u64_of};
 #[derive(Default)]
 struct State {
     input: Vec<u8>,
+    /// A curve row's points, for the next `procraft_panel_points`.
+    points: Vec<u8>,
     output: Vec<u8>,
     brushes: Vec<(u64, Rc<Params>)>,
     strokes: Vec<(i32, Stroke)>,
@@ -265,6 +267,35 @@ pub extern "C" fn procraft_action(_index: i32) -> i32 {
 pub extern "C" fn procraft_panel_event(row: i32, value: f32) -> i32 {
     with(|s| s.studio.touched(usize::try_from(row).unwrap_or(usize::MAX), value, &mut s.pending_tip));
     0
+}
+
+/// Where `len` bytes go for the next call: a curve row's points, told whole.
+#[unsafe(no_mangle)]
+pub extern "C" fn procraft_panel_in(len: i32) -> i32 {
+    with(|s| {
+        s.points.clear();
+        let n = usize::try_from(len).unwrap_or(0);
+        s.points.resize(n, 0);
+        s.points.as_mut_ptr() as i32
+    })
+}
+
+/// A curve row `row` of the studio's panel touched with its whole curve (f32s, x and y flat),
+/// read from where `procraft_panel_in` pointed.
+#[unsafe(no_mangle)]
+pub extern "C" fn procraft_panel_points(row: i32) -> i32 {
+    with(|s| {
+        let points: Vec<f32> = s
+            .points
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .filter(|f| f.is_finite())
+            .collect();
+        s.studio.curve_touched(usize::try_from(row).unwrap_or(usize::MAX), &points, &mut s.pending_tip);
+        0
+    })
 }
 
 /// A control's value, by its place in the manifest, as it starts and as it changes: the tip

@@ -68,6 +68,9 @@ enum Field {
     Opacity,
     Saturation,
     Lightness,
+    BlendingCurve,
+    DilutionCurve,
+    PersistenceCurve,
 }
 
 /// The studio, while it is open.
@@ -166,6 +169,22 @@ impl Studio {
                 Does::Set(field),
             );
         };
+        let curve_row = |rows: &mut Vec<String>, self_rows: &mut Vec<Does>, field: Field, label: &str, curve: &crate::motor::Curve| {
+            // a curve the file said nothing of shows level: what the studio keeps is what it shows
+            let points = if curve.points.is_empty() { vec![(0.0_f32, 1.0), (1.0, 1.0)] } else { curve.points.clone() };
+            let mut line = format!(
+                r#"{{ "type": "curve", "label": {}, "points": ["#,
+                quoted(label)
+            );
+            for (at, (x, y)) in points.iter().enumerate() {
+                if at > 0 {
+                    line.push_str(", ");
+                }
+                line.push_str(&format!("{}, {}", crate::motor::Curve::point_text(*x), crate::motor::Curve::point_text(*y)));
+            }
+            line.push_str("] }");
+            push(rows, self_rows, line, Does::Set(field));
+        };
         let choice = |rows: &mut Vec<String>, self_rows: &mut Vec<Does>, field: Field, label: &str, options: [&str; 2], chosen: usize| {
             push(
                 rows,
@@ -216,6 +235,9 @@ impl Studio {
             percent(&mut rows, &mut self.rows, Field::Blending, "Blending", p.blending);
             percent(&mut rows, &mut self.rows, Field::Dilution, "Dilution", p.dilution);
             percent(&mut rows, &mut self.rows, Field::Persistence, "Persistence", p.persistence);
+            curve_row(&mut rows, &mut self.rows, Field::BlendingCurve, "Blending curve", &p.curves[0]);
+            curve_row(&mut rows, &mut self.rows, Field::DilutionCurve, "Dilution curve", &p.curves[1]);
+            curve_row(&mut rows, &mut self.rows, Field::PersistenceCurve, "Persistence curve", &p.curves[2]);
             percent(&mut rows, &mut self.rows, Field::Drag, "Drag", p.drag);
             percent(&mut rows, &mut self.rows, Field::Blur, "Blur", p.blur);
             choice(
@@ -298,6 +320,29 @@ impl Studio {
         show(&json);
     }
 
+    /// A curve row `row` touched with its whole `points` (x and y flat): the setting it names
+    /// takes the curve, as the brush now says.
+    pub fn curve_touched(&mut self, row: usize, points: &[f32], pending: &mut Option<(u32, u32, Vec<u8>)>) {
+        apply_tip(pending);
+        let Some(Does::Set(field)) = self.rows.get(row).cloned() else { return };
+        if !points.len().is_multiple_of(2) {
+            return;
+        }
+        let curve = crate::motor::Curve::tidy(points.chunks(2).filter(|p| p.len() == 2).map(|p| (p[0], p[1])).collect());
+        let Some(p) = self.brush.as_mut() else { close(); return };
+        let at = match field {
+            Field::BlendingCurve => Some(0),
+            Field::DilutionCurve => Some(1),
+            Field::PersistenceCurve => Some(2),
+            _ => None,
+        };
+        if let Some(at) = at {
+            p.curves[at] = curve;
+            write_data(&p.write());
+        }
+        self.show();
+    }
+
     /// A touch on a row of the panel.
     pub fn touched(&mut self, row: usize, value: f32, pending: &mut Option<(u32, u32, Vec<u8>)>) {
         // a tip picture waiting goes into the brush being edited, whose data is writable while
@@ -331,6 +376,8 @@ impl Studio {
                     Field::Grain => p.grain = (value / 100.0).clamp(0.0, 1.0),
                     Field::Drag => p.drag = (value / 100.0).clamp(0.0, 1.0),
                     Field::Blur => p.blur = (value / 100.0).clamp(0.0, 1.0),
+                    // a curve's touch comes whole by procraft_panel_points, not here
+                    Field::BlendingCurve | Field::DilutionCurve | Field::PersistenceCurve => {}
                     Field::Opacity => p.opacity = (value / 100.0).clamp(0.0, 1.0),
                     Field::Saturation => p.saturation = (value / 100.0).clamp(0.0, 2.0),
                     Field::Lightness => p.lightness = (value / 100.0).clamp(0.0, 1.0),

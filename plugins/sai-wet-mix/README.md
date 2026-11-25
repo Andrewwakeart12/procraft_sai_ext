@@ -23,11 +23,13 @@ comes with a set of its brushes (Pencil, Brush, Watercolour, Acrylic, Blender, E
   colour mixed at an edge follows the brush out of it. What a dab reads of the canvas is the
   canvas as it was before the dab laid over it: the dab's own paint is taken back out of what is
   told, so a stroke dragging over its own work keeps mixing with what lies under it.
-- **Pressure maps the mixing.** `Blending` and `Dilution` each go through a pressure curve of the
-  brush's own, and the ones the brush starts with lean backwards: a light touch blends more of
-  the canvas in and lays less, a heavy one deposits the brush's own colour clean, as SAI's
-  watercolour does. `Persistence` starts flat (it does not follow the hand). The curves are
-  points from 0 to 1 across and up, kept with the brush.
+- **Pressure maps the mixing.** `Blending`, `Dilution` and `Persistence` each go through a pressure
+  curve of the brush's own. The blending's leans back the way a brush on a painted canvas does: a
+  light touch takes the canvas's colour in and carries it, a firm one lays its own over what is
+  there and the mixing is less — never nothing, so the brush mixes at any pressure. The dilution's
+  falls to nothing at a firm hand (a light touch washes, a firm one lays), and the persistence's
+  is level. The curves are points from 0 to 1 across and up, kept with the brush, and the studio
+  draws and edits each as the brush studio's pressure curves are.
 - **Dilution.** It waters the deposit everywhere: 0 lays the brush's full ink, 100 lays hardly
   anything at all, over paint as over blank canvas — a watery brush lays thin and wet, a dry one
   lays its ink, and a dragging one carries what it crosses but lays less of it the wetter it is.
@@ -63,18 +65,20 @@ the eraser and smudge tools, layers, masks, alpha lock, undo, QuickShape, symmet
 ## The brush studio
 
 The plugin's studio (its action `SAI wet mix brush studio`, which the app opens in place of its
-own for a brush this engine draws) shows the brush's settings as this page names them — density,
-opacity, min density, hardness, grain and the paint mode on **Ink**; blending, dilution,
-persistence, drag, blur and whether its paint stays wet between strokes on **Wet**; the
-stabiliser and the dab's questions on **Path**; and how the mixes are corrected on **Colour** —
-their chroma away from grey (**Saturation**, 200% the most, 100% the mix as it comes, where a
-mix of two colours can be as saturated as the more saturated of them but no further), and how
-much a mix keeps the brush's lightness (**Lightness**). Each change is written back to the brush
-and draws from the next stroke on, and the last row puts the brush back as the studio found it.
-The dabs' tip is the brush's own (its hardness profile) unless a picture was picked for it:
-**Tip picture** on the plugin's card takes a PNG or JPG whose grey is how much each part of the
-dab paints, kept with the one brush the studio is editing, so each brush can have a tip of its
-own. On the app the studio opens as a page of the brush studio itself, in its style.
+own for a brush this engine draws) shows the brush's settings as four sections of one panel —
+**SAI Ink** (what a dab lays, and its edge: min size, density, opacity, min density, hardness,
+grain, the paint mode, whether it erases), **SAI Wet** (how the canvas mixes in: blending with
+its pressure curve, dilution with its own, persistence with its own, the drag, the blur, and
+whether the paint stays wet between strokes), **SAI Path** (the stabiliser, the dab's questions,
+how the stroke builds) and **SAI Colour** (how the mixes are corrected: their chroma away from
+grey — a mix reaches the chroma of its more saturated colour at most — and how much a mix keeps
+the brush's lightness). The curves are drawn and edited as the brush studio's pressure curves
+are, the whole curve told back as it is. Each change is written back to the brush and draws from
+the next stroke on, and the last row puts the brush back as the studio found it. The dabs' tip is
+the brush's own (its hardness profile) unless a picture was picked for it: **Tip picture** on the
+plugin's card takes a PNG or JPG whose grey is how much each part of the dab paints, kept with
+the one brush the studio is editing, so each brush can have a tip of its own. On the app the
+studio opens as a page of the brush studio itself, in its style.
 
 ## What the app hands it
 

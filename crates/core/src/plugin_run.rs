@@ -347,6 +347,10 @@ const ACTION: &str = "procraft_action";
 /// layer added).
 const EVENT: &str = "procraft_event";
 const PANEL_EVENT: &str = "procraft_panel_event";
+/// Where `len` bytes go for the next call, and a panel's curve row touched with its whole curve
+/// (f32s, x and y flat), by its row's place.
+const PANEL_IN: &str = "procraft_panel_in";
+const PANEL_POINTS: &str = "procraft_panel_points";
 const CANVAS_NEW: &str = "procraft_canvas_new";
 const CANVAS_TOUCH: &str = "procraft_canvas_touch";
 const CANVAS_DRAW: &str = "procraft_canvas_draw";
@@ -1167,6 +1171,8 @@ pub(crate) struct Running {
     control: Option<TypedFunc<(i32, f32), ()>>,
     action: Option<TypedFunc<i32, i32>>,
     panel_event: Option<TypedFunc<(i32, f32), i32>>,
+    panel_in: Option<TypedFunc<i32, i32>>,
+    panel_points: Option<TypedFunc<i32, i32>>,
     event: Option<TypedFunc<i32, i32>>,
     canvas: Option<CanvasCalls>,
     layers: Option<LayerCalls>,
@@ -1343,6 +1349,8 @@ impl Running {
             let control = instance.get_typed_func(&store, CONTROL).ok();
             let action = instance.get_typed_func(&store, ACTION).ok();
             let panel_event = instance.get_typed_func(&store, PANEL_EVENT).ok();
+            let panel_in = instance.get_typed_func(&store, PANEL_IN).ok();
+            let panel_points = instance.get_typed_func(&store, PANEL_POINTS).ok();
             let event = instance.get_typed_func(&store, EVENT).ok();
             let canvas = (|| {
                 Some(CanvasCalls {
@@ -1448,6 +1456,8 @@ impl Running {
                 control,
                 action,
                 panel_event,
+                panel_in,
+                panel_points,
                 event,
                 canvas,
                 layers,
@@ -1670,6 +1680,27 @@ impl Running {
         let ran = guarded(|| long_call(store, panel_event, (row, value), &mut left, until).map(|_| ()));
         store.data_mut().session = None;
         ran
+    }
+
+    /// A panel's curve row `row` touched with its whole `points` (x and y flat), as a long call.
+    pub(crate) fn panel_points(&mut self, row: usize, points: &[f32]) -> Result<(), Stop> {
+        let Running { store, panel_in, panel_points, memory, .. } = self;
+        let (Some(panel_in), Some(panel_points), Some(memory)) = (panel_in.as_ref(), panel_points.as_ref(), memory.as_ref())
+        else {
+            return Ok(());
+        };
+        let row = i32::try_from(row).map_err(|_| Stop::Nonsense)?;
+        let mut bytes = Vec::with_capacity(points.len() * 4);
+        for p in points {
+            let p = p.clamp(0.0, 1.0);
+            bytes.extend_from_slice(&p.to_le_bytes());
+        }
+        let len = i32::try_from(bytes.len()).map_err(|_| Stop::Nonsense)?;
+        let (mut left, until) = (ACTION_FUEL, Instant::now() + MOST_ACTION_TIME);
+        let at = usize::try_from(guarded(|| long_call(store, panel_in, len, &mut left, until))?)
+            .map_err(|_| Stop::Nonsense)?;
+        memory.write(&mut *store, at, &bytes).map_err(|_| Stop::Nonsense)?;
+        guarded(|| long_call(store, panel_points, row, &mut left, until).map(|_| ()))
     }
 
     /// A new artwork of its own, `width` × `height`: whether it made one (false with no canvas).
