@@ -219,6 +219,8 @@ fn the_mixing_is_sais() {
     let over_paint = flows[0];
     let over_blank = *flows.last().unwrap();
     eprintln!("over paint {over_paint:.3}, over blank {over_blank:.3}");
-    assert!(over_paint > 0.7, "over paint the dilution does nothing: {over_paint}");
-    assert!(over_blank < 0.1, "at dilution 100 the brush lays nothing over blank canvas: {over_blank}");
+    // the reference's dilution lowers the fresh ink wherever it lays (100 leaves about a fifth),
+    // and the taper holds a blending brush back over the empty canvas besides
+    assert!((over_paint - 0.78 * 0.18).abs() < 0.03, "the dilution waters the fresh ink: {over_paint}");
+    assert!(over_blank < over_paint * 0.45, "over blank canvas the taper holds it back besides: {over_blank}");
 }

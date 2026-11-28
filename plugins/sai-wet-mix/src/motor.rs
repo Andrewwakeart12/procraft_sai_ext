@@ -248,7 +248,7 @@ impl Params {
         // the brush's own opacity, and the colour's corrections
         let (opacity, saturation, lightness) = match version {
             5 => (next().clamp(0.0, 1.0), next().clamp(0.0, 2.0), next().clamp(0.0, 1.0)),
-            _ => (1.0, 1.2, 0.0),
+            _ => (1.0, 1.0, 0.0),
         };
         let mut tail = tail.iter().copied();
         let mut next_byte = || tail.next().unwrap_or(0);
@@ -551,7 +551,14 @@ fn mix_oklab(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 /// [`mix_oklab`], with the mix's chroma held up: a blend of two colours keeps more of the
 /// saturation the two brought.
 fn mix_saturated(a: [f32; 3], b: [f32; 3], t: f32, keep: f32, most: f32) -> [f32; 3] {
-    let mixed = mix_oklab(a, b, t);
+    // the mix is plain linear light, as the reference stamp mixes; the OKLab path is only for a
+    // brush that asks its mixes lean from grey (keep past 1), where the plain lerp would wash
+    // a complementary pair through grey
+    let mixed = if keep <= 1.0 {
+        [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+    } else {
+        mix_oklab(a, b, t)
+    };
     let lab = linear_to_oklab(mixed);
     let chroma = lab[1].hypot(lab[2]);
     if chroma < 0.0001 {
@@ -810,11 +817,6 @@ pub struct Stroke {
     last_holding: f32,
     /// The questions it has asked and not had answered yet.
     asking: Vec<Asking>,
-    /// The answers, taken on one a dab: what the canvas held where each asked, and how far the
-    /// brush takes it on. The answers come back in batches (the app tells them between its
-    /// chunks of samples), and taken on all at once the brush's colour jumps in blocks along the
-    /// stroke — taken on one a dab it follows the canvas as a gradient.
-    pending: std::collections::VecDeque<([f32; 3], f32)>,
     /// What it has laid for the app, and what it still wants told.
     pub out: Vec<Dab>,
 }
@@ -871,7 +873,6 @@ impl Stroke {
             mask_mean: 0.85,
             last_holding: 0.72,
             asking: Vec::new(),
-            pending: std::collections::VecDeque::new(),
             out: Vec::new(),
         };
         stroke.mask_mean = mask_mean_of(stroke.p.hardness);
@@ -888,27 +889,9 @@ impl Stroke {
             // canvas's paint in dab by dab, as the answers come
             let radius = (stroke.diameter * 0.5).min(under.side as f32 * 0.5 - 2.0).max(0.5);
             let (cx, cy) = (under.x0 as f32 + under.side as f32 * 0.5, under.y0 as f32 + under.side as f32 * 0.5);
-            if let Some((alpha, colour)) = sample_under(&under, cx, cy, radius, stroke.p.hardness) {
+            if let Some((alpha, _)) = sample_under(&under, cx, cy, radius, stroke.p.hardness) {
                 stroke.canvas_alpha = alpha;
                 stroke.canvas_seen = true;
-                // the first dab's pickup, as the reference stamp does at its first touch: the
-                // brush's paint pulled towards the canvas's by the blending, as far as there is
-                // paint there
-                let pick = (stroke.p.blending * alpha).clamp(0.0, 1.0);
-                let canvas_lin = colour.map(srgb_to_linear);
-                let pick_lin = [
-                    stroke.brush[0] + (canvas_lin[0] - stroke.brush[0]) * pick,
-                    stroke.brush[1] + (canvas_lin[1] - stroke.brush[1]) * pick,
-                    stroke.brush[2] + (canvas_lin[2] - stroke.brush[2]) * pick,
-                ];
-                // how far the mixes lean from grey is the brush's to say, capped at the more
-                // saturated of the two colours it mixed
-                let chroma = |c: [f32; 3]| {
-                    let lab = linear_to_oklab(c);
-                    lab[1].hypot(lab[2])
-                };
-                let most = chroma(stroke.brush).max(chroma(canvas_lin));
-                stroke.brush = mix_saturated(pick_lin, stroke.brush, (stroke.p.persistence * stroke.p.curves[2].eval(1.0)).clamp(0.0, 1.0), stroke.p.saturation, most);
             }
         }
         stroke
@@ -1137,12 +1120,6 @@ impl Stroke {
         self.out.push(dab);
         self.last_dab = [x, y];
 
-        // what the canvas held where an earlier dab asked, taken on now, one step a dab: the
-        // brush's colour follows the canvas as a gradient, not in the blocks a batch would make
-        if let Some((target, step)) = self.pending.pop_front() {
-            self.brush = mix_oklab(self.brush, target, step);
-        }
-
         // what lies under where it landed, for the reservoir before the next dabs: its middle, and
         // where the brush asks, its two sides along the stroke, so a stroke crossing a colour's
         // edge carries the gradient it finds
@@ -1240,16 +1217,10 @@ impl Stroke {
                     lab[1].hypot(lab[2])
                 };
                 let most = chroma(own).max(chroma(picked));
-                let kept = mix_saturated(picked, own, hold, self.p.saturation, most);
-                // the reservoir as it now is, taken on by the next dab laid
-                self.pending.push_back((kept, 1.0));
-                // a batch far longer than the dabs lay one a dab: take the oldest on at once,
-                // so the queue never lags the stroke whole
-                while self.pending.len() > 32 {
-                    if let Some((kept, _)) = self.pending.pop_front() {
-                        self.brush = kept;
-                    }
-                }
+                // the reservoir takes the answer on at once, as the reference stamp reads the
+                // canvas direct: a queue here lagged the colour by the app's batches, and the
+                // lag laid the mix in blocks along the stroke
+                self.brush = mix_saturated(picked, own, hold, self.p.saturation, most);
                 self.canvas_alpha = alpha;
             } else {
                 // over blank canvas nothing is picked up: the brush keeps its load
