@@ -4,13 +4,13 @@
 //! the dabs it answers on the GPU.
 //!
 //! - Importing: a `.saimix` brush file (text, `key = value` in a `[Name]` section a brush) read
-//!   into brushes whose data is the motor's parameters. See `motor.rs`.
+//!   into brushes whose data is the motor's parameters. See the `motor` module.
 //! - Loading: the data read again, and how the brush looks to the app: its tip (the hardness
 //!   profile), its texture (the paper's tooth), whether it erases, its blend mode, and how big a
 //!   square of its layer's colours under where a stroke starts it wants.
 //! - Drawing: the wet mixer itself — the reservoir, the blending, the dilution and the
 //!   persistence, the pressure-mapped size and density, the stabiliser and the spline — dab by
-//!   dab, each asking the colours under where it lands. See `motor.rs`.
+//!   dab, each asking the colours under where it lands. See the `motor` module.
 
 pub mod appdata;
 pub mod motor;

@@ -832,7 +832,7 @@ private fun StudioPad(vm: CanvasViewModel, modifier: Modifier) {
 private fun StudioSettings(vm: CanvasViewModel, modifier: Modifier) {
     // a plugin's brush studio held as the studio's last page: its rows, in the studio's own style
     if (vm.studioPlugin && vm.studioTab >= STUDIO_TABS.size) {
-        Column(modifier.verticalScroll(remember(vm.studioTab) { androidx.compose.foundation.ScrollState(0) }).padding(start = 20.dp, end = 20.dp, bottom = 77.dp)) {
+        Column(modifier.kineticVerticalScroll(remember(vm.studioTab) { androidx.compose.foundation.ScrollState(0) }).padding(start = 20.dp, end = 20.dp, bottom = 77.dp)) {
             PluginStudioRows(vm)
         }
         return

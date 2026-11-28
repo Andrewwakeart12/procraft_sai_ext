@@ -224,3 +224,106 @@ fn the_mixing_is_sais() {
     assert!((over_paint - 0.78 * 0.18).abs() < 0.03, "the dilution waters the fresh ink: {over_paint}");
     assert!(over_blank < over_paint * 0.45, "over blank canvas the taper holds it back besides: {over_blank}");
 }
+
+#[test]
+fn all_basic_color_transitions_mix_accurately() {
+    let mut p = Params::default();
+    p.blending = 0.65;
+    p.persistence = 0.72;
+    p.dilution = 0.25;
+
+    let hue_of = |c: [f32; 3]| {
+        let lab = linear_to_oklab(c.map(srgb_to_linear));
+        lab[1].atan2(lab[2])
+    };
+    let chroma_of = |c: [f32; 3]| {
+        let lab = linear_to_oklab(c.map(srgb_to_linear));
+        lab[1].hypot(lab[2])
+    };
+
+    // Helper to run a stroke of `fg` over a solid `canvas` color and return the final reservoir & laid dabs
+    let run_transition = |fg: [f32; 3], canvas_u8: [u8; 4], dabs: usize| -> ([f32; 3], Vec<[f32; 3]>) {
+        let mut stroke = Stroke::new(
+            p.clone(),
+            fg,
+            1.0,
+            34.0,
+            0,
+            1,
+            Some(under_square(canvas_u8, 128)),
+        );
+        let canvas_f32 = [
+            canvas_u8[0] as f32 / 255.0,
+            canvas_u8[1] as f32 / 255.0,
+            canvas_u8[2] as f32 / 255.0,
+            canvas_u8[3] as f32 / 255.0,
+        ];
+        let mut laid = Vec::new();
+        for step in 0..dabs {
+            stroke.out.clear();
+            stroke.add(&[[100.0 + step as f32 * 3.0, 100.0, 1.0, 0.0, 0.0, 0.0, step as f32 * 8.0]]);
+            let asks = stroke.out.iter().filter(|d| d.flags & TELLS_UNDER != 0).count();
+            if asks > 0 {
+                stroke.told(&vec![canvas_f32; asks]);
+            }
+            for d in stroke.out.iter().filter(|d| d.flags & OWN_COLOUR != 0) {
+                laid.push(d.colour);
+            }
+        }
+        (stroke.brush, laid)
+    };
+
+    // 1. Yellow over Blue -> Green (subtractive/perceptual check: should NOT turn muddy gray)
+    let (res_green, _) = run_transition([1.0, 1.0, 0.0], [0, 0, 255, 255], 12);
+    assert!(res_green[1] > 0.35, "yellow + blue should yield strong green channel: {:?}", res_green);
+    assert!(chroma_of(res_green) > 0.08, "yellow + blue should stay chromatic (green), not muddy gray: {:?}", res_green);
+
+    // 2. Red over Yellow -> Orange
+    let (res_orange, _) = run_transition([1.0, 0.0, 0.0], [255, 255, 0, 255], 12);
+    assert!(
+        res_orange[0] > 0.6 && res_orange[1] > 0.25 && res_orange[2] < 0.15,
+        "red + yellow should yield orange: {:?}",
+        res_orange
+    );
+
+    // 3. Blue over Red -> Purple/Magenta
+    let (res_purple, _) = run_transition([0.0, 0.0, 1.0], [255, 0, 0, 255], 12);
+    assert!(
+        res_purple[0] > 0.25 && res_purple[2] > 0.25 && res_purple[1] < 0.15,
+        "blue + red should yield purple: {:?}",
+        res_purple
+    );
+
+    // 4. White over Black -> Neutral Gray (no hue drift or chroma artifacts)
+    let (res_gray, _) = run_transition([1.0, 1.0, 1.0], [0, 0, 0, 255], 12);
+    assert!(
+        (res_gray[0] - res_gray[1]).abs() < 0.03 && (res_gray[1] - res_gray[2]).abs() < 0.03,
+        "white + black must stay neutral gray without tinting: {:?}",
+        res_gray
+    );
+    assert!(chroma_of(res_gray) < 0.02, "gray mix must have near-zero chroma: {:?}", res_gray);
+
+    // 5. Complementary Colors: Red over Cyan -> Desaturated Neutral (must lose chroma, not swing around the hue wheel)
+    let (res_comp, laid_comp) = run_transition([1.0, 0.0, 0.0], [0, 255, 255, 255], 20);
+    let start_chroma = chroma_of([1.0, 0.0, 0.0]);
+    assert!(
+        chroma_of(res_comp) < start_chroma * 0.5,
+        "complementary mix should desaturate toward neutral: {:?}",
+        res_comp
+    );
+    // Ensure laid dabs smoothly reduce chroma rather than spiking
+    let max_laid_chroma = laid_comp.iter().map(|&c| chroma_of(c)).fold(0.0_f32, f32::max);
+    assert!(
+        max_laid_chroma <= start_chroma * 1.05,
+        "complementary transition should not spike in chroma: {max_laid_chroma}"
+    );
+
+    // 6. Analogous Transition: Cyan -> Blue -> Purple progression check
+    let (_, laid_analogous) = run_transition([0.0, 1.0, 1.0], [0, 0, 255, 255], 15);
+    let first_hue = hue_of(*laid_analogous.first().unwrap());
+    let last_hue = hue_of(*laid_analogous.last().unwrap());
+    assert!(
+        (first_hue - last_hue).abs() > 0.05,
+        "hue should smoothly progress from cyan toward blue"
+    );
+}

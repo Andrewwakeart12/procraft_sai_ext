@@ -880,9 +880,15 @@ impl Making {
 /// app read the brush meanwhile; a preview, drawn off the interface's threads, waits. Its strokes
 /// go on the plugin's own code, with what drawing always had.
 pub(crate) fn look_of(hooks: &Arc<Hooks>, brush: &Brush, wait: bool) -> Option<(Arc<BrushLook>, u64)> {
+    crate::plugin_trace!(
+        "look_of brush={} engine={}",
+        brush.name,
+        brush.engine.as_ref().map_or("none", |e| e.engine.as_str())
+    );
     let outside = brush.engine.as_ref()?;
     let (plugin, running, index) = hooks.engine(&outside.engine)?;
     let id = data_id(&outside.data);
+    crate::plugin_trace!("look_of brush={} engine={} index={index} id={id} data={}", brush.name, outside.engine, outside.data.len());
     if let Some(look) = hooks.look_kept(&outside.engine, id) {
         return Some((look, id));
     }
@@ -986,8 +992,14 @@ pub(crate) fn begin_stroke(
     under: Option<(i32, i32, u32, Vec<u8>)>,
     (width, height): (u32, u32),
 ) -> Option<(EngineHalf, EngineHalf)> {
+    crate::plugin_trace!(
+        "begin_stroke brush={} engine={}",
+        brush.name,
+        brush.engine.as_ref().map_or("none", |e| e.engine.as_str())
+    );
     let outside = brush.engine.as_ref()?;
     let (plugin, running, index) = hooks.engine(&outside.engine)?;
+    crate::plugin_trace!("begin_stroke brush={} engine={} index={index} id={id}", brush.name, outside.engine);
     let mut record = Record::default();
     let floats = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
     record
