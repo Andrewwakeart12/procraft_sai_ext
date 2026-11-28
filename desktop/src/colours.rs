@@ -4,12 +4,14 @@
 //! colour's companions; Value: number sliders and the hex code), the history, the default
 //! palette's swatches and the mode tabs.
 
+use crate::scroll::{ScrollArea, ScrollOffset};
 use egui::{Align2, Color32, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui, UiBuilder, pos2, vec2};
 use std::sync::Arc;
 
 use procraft_core::{
-    CanvasSession, ColourHistory, ColourModel, ColourPlace, HueControl, Palettes, Plugins, SLIDER_HUES, colours_in_p3,
-    harmony_wheel, hue_at, hue_position, oklab_of, oklab_slid, oklab_to_rgb, oklab_tracks, p3_hsv_of, p3_hsv_to_rgb,
+    CanvasSession, ColourHistory, ColourModel, ColourPlace, HueControl, KeptColours, Palettes, Plugins, SLIDER_HUES,
+    colours_in_p3, harmony_wheel, hue_at, hue_position, oklab_of, oklab_slid, oklab_to_rgb, oklab_tracks, p3_hsv_of,
+    p3_hsv_to_rgb,
 };
 
 use crate::colour_drop::{ColourDrop, Touch};
@@ -251,6 +253,9 @@ pub struct Colours {
     pub secondary: [f32; 3],
     /// The colours painted with lately, kept by the shared core (each canvas adds to it).
     pub history: Arc<ColourHistory>,
+    /// The brush colour, the masks' and the second colour as last left, kept by the shared core in
+    /// their file as they change (see [`Colours::keep`]).
+    kept: Arc<KeptColours>,
     /// The palettes, kept by the shared core (the default one shows here).
     pub palettes: Arc<Palettes>,
     pickers: Pickers,
@@ -273,7 +278,7 @@ pub struct Colours {
     /// The short panel's "•••" (where it is) and its menu.
     short_dots: Rect,
     /// How far the picker is scrolled, in a window too short for all of it.
-    scrolled: f32,
+    scrolled: ScrollOffset,
     short_menu: crate::menu::Menu,
     /// Plugins' menus at Classic's corner: their choices (none: no button), the button there and
     /// its menu, and a choice picked from it, for the app to make and keep.
@@ -318,13 +323,21 @@ pub struct Colours {
 
 impl Default for Colours {
     fn default() -> Colours {
-        let kept = crate::files::kept_colours().unwrap_or(([0.59, 1.0, 1.0], [0.0; 3]));
+        // kept from one run to the next (a test's colours leave the file be)
+        let kept = if cfg!(test) {
+            KeptColours::new()
+        } else {
+            KeptColours::open(crate::files::app_dir().join("colour").to_string_lossy().into_owned())
+        };
+        let three = |c: Vec<f32>| <[f32; 3]>::try_from(c).ok();
         Colours {
             // as last left, else the blue a first start has (as Android's)
-            hsv: kept.0,
-            other: kept.1,
+            hsv: three(kept.brush()).unwrap_or(procraft_core::FIRST_BRUSH_COLOUR),
+            other: three(kept.mask()).unwrap_or(procraft_core::FIRST_MASK_COLOUR),
+            // as last left, else white (a first start's)
+            secondary: three(kept.second()).unwrap_or(procraft_core::FIRST_SECOND_COLOUR),
+            kept,
             on_mask: false,
-            secondary: [1.0, 1.0, 1.0],
             // kept from one run to the next, as the palettes are (a test's strokes leave the
             // file be)
             history: if cfg!(test) {
@@ -349,7 +362,7 @@ impl Default for Colours {
             new_palette_button: Rect::NOTHING,
             swatch_press: None,
             short_dots: Rect::NOTHING,
-            scrolled: 0.0,
+            scrolled: ScrollOffset::default(),
             short_menu: crate::menu::Menu::default(),
             classic_choices: Vec::new(),
             classic_button: Rect::NOTHING,
@@ -640,6 +653,15 @@ impl Colours {
         if self.on_mask { (self.other, self.hsv) } else { (self.hsv, self.other) }
     }
 
+    /// The brush colour, the masks' and the second colour kept for the next start, told every
+    /// frame: the core writes them as they change (soon, off this thread), so a run ended any way
+    /// at all keeps them.
+    pub fn keep(&self) {
+        let (brush, mask) = self.brush_and_mask();
+        self.kept.keep(brush.to_vec(), mask.to_vec());
+        self.kept.keep_second(self.secondary.to_vec());
+    }
+
     pub fn send(&self, session: &CanvasSession) {
         // picking the background's colour, the brush keeps its own
         if self.background {
@@ -700,7 +722,9 @@ impl Colours {
         };
         let height = whole.min(screen.height() - pc::BAR_HEIGHT - PANEL_MARGIN);
         let overflow = whole - height;
-        self.scrolled = self.scrolled.min(overflow);
+        if overflow <= 0.0 {
+            self.scrolled = ScrollOffset::default();
+        }
         let mut hex_row = Rect::NOTHING;
         let rect = Rect::from_min_size(pos2(left, top), vec2(PANEL_WIDTH, height));
         let rect = panel::hung_rect(ctx, rect, whole, PANEL_MARGIN);
@@ -786,15 +810,30 @@ impl Colours {
             let clip = ui.clip_rect();
             let top = if overflow > 0.0 {
                 let view = Rect::from_min_max(pos2(body.left(), top), pos2(body.right(), body.bottom() - 70.0));
-                let dragged = ui.interact(view, ui.scope_id().with("scroll"), Sense::drag()).drag_delta().y;
+                let grab = ui.interact(view, ui.scope_id().with("scroll"), Sense::drag());
+                let now = ui.input(|i| i.time);
+                let extent = view.height();
+                if grab.dragged_by(egui::PointerButton::Primary) {
+                    self.scrolled.drag(-grab.drag_delta().y, overflow, extent);
+                } else if grab.drag_stopped_by(egui::PointerButton::Primary) {
+                    let speed = panel::in_panel_by(ctx, ui.input(|i| i.pointer.velocity())).y;
+                    self.scrolled.release(-speed, overflow, extent, now);
+                } else if self.scrolled.advance(now) {
+                    ui.request_repaint();
+                } else {
+                    // at rest in a window grown since: within its new reach
+                    self.scrolled.position = self.scrolled.position.clamp(0.0, overflow);
+                }
                 let wheel = if ui.rect_contains_pointer(view) {
                     ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y))
                 } else {
                     0.0
                 };
-                self.scrolled = (self.scrolled - dragged - wheel).clamp(0.0, overflow);
+                if wheel != 0.0 {
+                    self.scrolled.wheel(-wheel, overflow);
+                }
                 ui.set_clip_rect(clip.intersect(view));
-                top - self.scrolled
+                top - self.scrolled.position
             } else {
                 top
             };
@@ -888,7 +927,7 @@ impl Colours {
             if let Some(mode) = mode_tabs(ui, look, tabs, self.mode) {
                 self.mode = mode;
                 self.hex = None;
-                self.scrolled = 0.0;
+                self.scrolled = ScrollOffset::default();
             }
         });
         if self.mode == Mode::Harmony {
@@ -1736,7 +1775,7 @@ impl Colours {
         let default = self.palettes.default_palette();
         let pad = if self.palette_cards { 8.0 } else { 8.5 };
         ui.scope_builder(UiBuilder::new().max_rect(list), |ui| {
-            egui::ScrollArea::vertical()
+            ScrollArea::vertical()
                 .id_salt("palettes")
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(ui, |ui| {
@@ -2389,6 +2428,22 @@ mod tests {
             let back = hue_at(HueControl::Slider, hue_position(HueControl::Slider, hue));
             assert!((back - hue).abs() < 1e-3, "{hue} came back {back}");
         }
+    }
+
+    #[test]
+    fn the_second_colour_swapped_in_is_kept_for_the_next_start() {
+        let session = CanvasSession::new(64, 64);
+        let mut colours = Colours::default();
+        assert_eq!(colours.secondary, [1.0, 1.0, 1.0], "white at first");
+        colours.set_rgb(&session, 0xFF0000);
+        colours.swap(&session);
+        assert_eq!(colours.secondary, [1.0, 0.0, 0.0]);
+        // told with the others each frame
+        colours.keep();
+        assert_eq!(colours.kept.second(), vec![1.0, 0.0, 0.0]);
+        colours.swap(&session);
+        colours.keep();
+        assert_eq!(colours.kept.second(), vec![1.0, 1.0, 1.0]);
     }
 
     #[test]

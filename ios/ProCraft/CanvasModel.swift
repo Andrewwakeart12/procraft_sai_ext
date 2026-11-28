@@ -81,8 +81,9 @@ final class CanvasModel {
         set { AppSettings.shared.colorMode = ColorMode.allCases.firstIndex(of: newValue) ?? 0 }
     }
     /// The second colour (0xRRGGBB), beside the current one in the colour panel: swapped with it,
-    /// and mixed in by brushes whose colour dynamics say so.
-    private(set) var secondaryRgb: UInt32 = 0xFFFFFF
+    /// and mixed in by brushes whose colour dynamics say so. Kept for the next start with the
+    /// others (white at first).
+    private(set) var secondaryRgb: UInt32 = CanvasModel.rgb(ofKept: CanvasModel.keptColours.second())
     /// The paint colour as hue (0..1), saturation and brightness.
     private(set) var hue: Float = 0
     private(set) var saturation: Float = 0
@@ -167,7 +168,7 @@ final class CanvasModel {
     @ObservationIgnored private var onMask = false
     /// The colour not in use (hue, saturation, brightness): masks' while a layer of another kind is
     /// current, the brush's while a mask is.
-    @ObservationIgnored private var otherColour: [Float] = AppSettings.shared.maskColor
+    @ObservationIgnored private var otherColour: [Float] = CanvasModel.keptColours.mask()
     /// What is drawn over the canvas follows the view while it moves into place.
     @ObservationIgnored private var settling: Timer?
     /// A save failed and was told of: the next isn't, until one succeeds again.
@@ -181,6 +182,21 @@ final class CanvasModel {
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         return ColourHistory.open(path: support.appendingPathComponent("colour-history.json").path)
+    }()
+
+    /// The brush colour, the masks' and the second colour, kept by the shared core in their file as
+    /// each changes, so the next start finds them however this run ends (killed, nothing runs on
+    /// the way out).
+    static let keptColours: KeptColours = {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        let kept = KeptColours.open(path: support.appendingPathComponent("colour").path)
+        // the colours earlier versions kept in the app's settings, once
+        if !kept.wasKept() {
+            kept.keep(brush: AppSettings.shared.brushColor, mask: AppSettings.shared.maskColor)
+        }
+        return kept
     }()
 
     /// The modify button was pressed: the next touch on the canvas picks a colour (the touches
@@ -424,9 +440,10 @@ final class CanvasModel {
         history = Self.colourHistory.colours()
         refreshPalettes()
         // the colour as it was last left
-        hue = settings.brushColor[0]
-        saturation = settings.brushColor[1]
-        brightness = settings.brushColor[2]
+        let brush = Self.keptColours.brush()
+        hue = brush.first ?? AppSettings.defaultHue
+        saturation = brush.dropFirst().first ?? 1
+        brightness = brush.dropFirst(2).first ?? 1
         applyColor()
         tool = session.info().tool
         currentBrush = session.currentBrush()
@@ -445,6 +462,8 @@ final class CanvasModel {
 
     deinit {
         CanvasLife.gone(.model)
+        // (one left: the log says how long after)
+        CanvasLife.modelGone(ObjectIdentifier(self))
     }
 
     /// Where the brush library and the brushes in use are kept.
@@ -1130,6 +1149,24 @@ final class CanvasModel {
                 self?.keepPreview(key, image, shaded: under)
             }
         }
+    }
+
+    /// The library closed, its lists standing as `spot` says (kept for when it opens again on the
+    /// same set): the core lets go of the canvas its sample strokes are drawn on (100 MB and more
+    /// of the GPU's memory after a heavy set), made again for the next. The pictures stay, so it
+    /// opens again at once.
+    func libraryClosed(_ spot: LibraryScroll?) {
+        if let spot {
+            session.libraryClosed(scroll: spot)
+        }
+        let session = session
+        DispatchQueue.global(qos: .utility).async { session.letGoOfPreviews() }
+    }
+
+    /// Where the brush library's lists start as it opens: as they stood when it last closed on
+    /// the set it shows now, else none (the shown set and the brush in use are brought into sight).
+    func libraryStart() -> LibraryScroll? {
+        session.libraryOpens(shownSet: Int32(clamping: shownSet))
     }
 
     /// `image` kept as brush `key`'s sample stroke, the oldest let go past the most kept.
@@ -2175,12 +2212,21 @@ final class CanvasModel {
         setRgb(secondaryRgb)
         secondaryRgb = current
         pushSecondary()
+        let c = secondaryRgb
+        Self.keptColours.keepSecond(second: [16, 8, 0].map { Float((c >> UInt32($0)) & 0xFF) / 255 })
     }
 
     private func pushSecondary() {
         let c = secondaryRgb
         let channel = { (shift: UInt32) in Float((c >> shift) & 0xFF) / 255 }
         session.setSecondaryColor(r: channel(16), g: channel(8), b: channel(0))
+    }
+
+    /// The second colour (0xRRGGBB) from the red, green and blue (0..1) the core keeps it as; white
+    /// for anything that isn't three numbers.
+    static func rgb(ofKept kept: [Float]) -> UInt32 {
+        guard kept.count == 3, kept.allSatisfy({ $0.isFinite }) else { return 0xFFFFFF }
+        return kept.reduce(UInt32(0)) { ($0 << 8) | UInt32((min(max($1, 0), 1) * 255).rounded()) }
     }
 
     private func applyColor() {
@@ -2199,11 +2245,11 @@ final class CanvasModel {
         keepColour()
     }
 
-    /// Keeps the brush colour and the masks' for the next session.
+    /// Keeps the brush colour and the masks' for the next start (the core writes them soon, off
+    /// this thread).
     private func keepColour() {
         let now = [hue, saturation, brightness]
-        AppSettings.shared.brushColor = onMask ? otherColour : now
-        AppSettings.shared.maskColor = onMask ? now : otherColour
+        Self.keptColours.keep(brush: onMask ? otherColour : now, mask: onMask ? now : otherColour)
     }
 
     /// A mask became current, or stopped being: the colour trades places with the other kind's, as
@@ -2655,9 +2701,14 @@ final class CanvasModel {
             // off the main thread: a big artwork's first frame holds the session a while
             DispatchQueue.global(qos: .utility).async {
                 let reason = session.takeSaveFailure()
+                // opened again from its folder after the graphics stopped (counted)
+                let reopened = session.reopenedAfterLoss()
                 let failure = session.takeFailure()
-                guard reason != nil || failure != nil else { return }
+                guard reason != nil || failure != nil || reopened > 0 else { return }
                 DispatchQueue.main.async {
+                    if let self, reopened != self.reopenedSeen {
+                        self.reopenedAgain(reopened)
+                    }
                     if let reason {
                         self?.saveFailed(reason)
                     }
@@ -2668,6 +2719,20 @@ final class CanvasModel {
                 }
             }
         }
+    }
+
+    /// How many times the artwork was opened again after the graphics stopped, as last read.
+    @ObservationIgnored private var reopenedSeen: UInt64 = 0
+
+    /// The artwork was opened again from its folder after the graphics stopped (`count` times): its
+    /// layers, their thumbnails and the undo buttons read again.
+    private func reopenedAgain(_ count: UInt64) {
+        reopenedSeen = count
+        thumbnails.removeAll()
+        thumbnailVersions.removeAll()
+        refresh()
+        refreshView()
+        refreshThumbnails()
     }
 
     /// A save failed, for `reason`: said the first time since one last succeeded (the storage full

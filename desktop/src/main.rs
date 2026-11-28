@@ -28,8 +28,10 @@ mod filter_list;
 #[cfg(target_os = "macos")]
 mod finder;
 mod floating_panels;
+mod frame_parts;
 mod gallery;
 mod gesture_controls;
+mod gpus;
 mod gradient_map;
 mod guide_editor;
 mod held_layers;
@@ -56,6 +58,7 @@ mod quick_menu;
 mod recolor;
 mod reference;
 mod screen;
+mod scroll;
 mod selection;
 mod settings;
 mod shortcuts;
@@ -74,6 +77,7 @@ mod transform;
 mod transform_numeric;
 mod ui;
 mod video;
+mod window_watch;
 mod zoom;
 
 use std::sync::Arc;
@@ -161,16 +165,17 @@ const LAYERS_ON_GPU: u64 = 2 << 30;
 const LAYERS_ON_SHARED_GPU_LEAST: u64 = 512 << 20;
 
 /// What the layers' textures may take on the GPU (see [`LAYERS_ON_GPU`]), on a GPU that has its own
-/// memory or `shares` the computer's `memory` (bytes, none if the system doesn't say). A graphics
-/// card holds 2 GiB of them. An integrated GPU has at most half the computer's memory (as Windows
-/// gives it), which the system and every other app draw on too, and running out of it loses the
-/// device (wgpu loses it on a copy it can't make room for): its layers take an eighth of the
+/// memory (`dedicated`, bytes, where the system says) or `shares` the computer's `memory` (bytes,
+/// none if the system doesn't say). A graphics card holds half its own memory of them, up to 2 GiB
+/// (see [`gpus::layers_on_card`]). An integrated GPU has at most half the computer's memory (as
+/// Windows gives it), which the system and every other app draw on too, and running out of it loses
+/// the device (wgpu loses it on a copy it can't make room for): its layers take an eighth of the
 /// computer's memory, 512 MiB to 2 GiB. A laptop of 8 GB gives them 1 GiB, which the canvas takes
 /// for a device of little memory: its history's older steps kept compressed off the GPU, and fewer
 /// of wet paint's marks to go back to.
-fn layers_on_gpu(shares: bool, memory: Option<u64>) -> u64 {
+fn layers_on_gpu(shares: bool, memory: Option<u64>, dedicated: Option<u64>) -> u64 {
     match (shares, memory) {
-        (false, _) => LAYERS_ON_GPU,
+        (false, _) => gpus::layers_on_card(dedicated, LAYERS_ON_GPU),
         (true, Some(memory)) => (memory / 8).clamp(LAYERS_ON_SHARED_GPU_LEAST, LAYERS_ON_GPU),
         (true, None) => LAYERS_ON_GPU / 2,
     }
@@ -214,14 +219,22 @@ const TITLE_CHECK: Duration = Duration::from_secs(1);
 const SLOW_EVENT: Duration = Duration::from_millis(100);
 
 /// Logs, once dropped, a window event that took longer than [`SLOW_EVENT`] (a dialog it waited on
-/// counts too): what holds the window up shows in the log.
+/// counts too), with the parts of it that took long (see [`frame_parts`]): what holds the window up
+/// shows in the log.
 struct Timed(&'static str, Instant);
+
+impl Timed {
+    fn new(what: &'static str) -> Timed {
+        frame_parts::begin();
+        Timed(what, Instant::now())
+    }
+}
 
 impl Drop for Timed {
     fn drop(&mut self) {
         let took = self.1.elapsed();
         if took > SLOW_EVENT {
-            log::warn!("{} took {} ms", self.0, took.as_millis());
+            log::warn!("{} took {} ms{}", self.0, took.as_millis(), frame_parts::said());
         }
     }
 }
@@ -335,6 +348,7 @@ fn main() {
         interface_touches: input::InterfaceTouches::default(),
         modifiers: winit::keyboard::ModifiersState::empty(),
         maximised_before_full_screen: false,
+        window_watch: window_watch::WindowWatch::default(),
         closed: false,
         leave_question: questions::LeaveQuestion::default(),
         left_unsaved: None,
@@ -419,6 +433,8 @@ struct App {
     modifiers: winit::keyboard::ModifiersState,
     /// The window was maximised as it went full screen, and is maximised again as it comes back.
     maximised_before_full_screen: bool,
+    /// Whether the window is full screen and counted as hidden, as last seen (for the log).
+    window_watch: window_watch::WindowWatch,
     /// The window was closed (the artwork open kept): the app's end needs nothing more.
     closed: bool,
     /// Whether to leave the artwork open without saving it, asked once it couldn't be saved; what
@@ -500,7 +516,9 @@ fn full_screen_key(key: &winit::keyboard::Key, modifiers: winit::keyboard::Modif
 /// window is put back to its own size first and maximised again as it comes back: left maximised,
 /// Windows keeps it to the screen less the task bar, and the task bar's strip shows black.
 fn toggle_full_screen(window: &Window, maximised_before: &mut bool) {
-    if window.fullscreen().is_some() {
+    let leaving = window.fullscreen().is_some();
+    log::info!("full screen asked {} by its key", if leaving { "off" } else { "on" });
+    if leaving {
         pen::set_full_screen(false);
         window.set_fullscreen(None);
         if std::mem::take(maximised_before) {
@@ -560,6 +578,10 @@ impl ApplicationHandler for App {
         if let Err(e) = read.spawn(|| procraft_core::prepare_brushes(files::brushes_dir())) {
             log::warn!("reading the brushes ahead: {e}");
         }
+        // how much memory of its own each GPU has, and the one picked in the settings, for the
+        // choice of which to draw with (before the backends' order, which goes by it)
+        gpus::tell_gpu_memory();
+        procraft_gpu::prefer_gpu(self.ui.gpu_preference());
         // in this machine's order, from the backend the last run used, or the next if that one
         // was at risk when it stopped
         let order = startup::backend_order();
@@ -572,12 +594,12 @@ impl ApplicationHandler for App {
         let display = event_loop.owned_display_handle();
         let screen = match Screen::new(window, &display, order, from, tried, startup::gpu_trying, self.wake.clone()) {
             Ok((s, backend)) => {
-                startup::gpu_made(backend);
+                startup::gpu_made(backend, &s.gpu.adapter.get_info());
                 // on OpenGL, whether the drivers gave it the GPU Direct3D 12 would draw with
                 startup::gpu_drawing(&s.gpu.adapter.get_info());
                 // the layers' room on the GPU, by whether its memory is the computer's (before any
                 // canvas is made)
-                let layers = layers_on_gpu(s.gpu.shares_memory(), memory_total());
+                let layers = layers_on_gpu(s.gpu.shares_memory(), memory_total(), s.gpu.dedicated_memory());
                 log::info!("the layers' textures may take {} MB on the GPU", layers >> 20);
                 procraft_core::set_resident_budget(layers);
                 s
@@ -607,8 +629,7 @@ impl ApplicationHandler for App {
         if matches!(event, WindowEvent::AxisMotion { .. }) {
             return;
         }
-        let _timed =
-            Timed(if event == WindowEvent::RedrawRequested { "a frame" } else { "a window event" }, Instant::now());
+        let _timed = Timed::new(if event == WindowEvent::RedrawRequested { "a frame" } else { "a window event" });
         if self.projection.as_ref().is_some_and(|p| p.window.id() == id) {
             self.projection_event(event);
             return;
@@ -692,6 +713,17 @@ impl ApplicationHandler for App {
                 self.dropped.push(path);
                 screen.window.request_redraw();
             }
+            // shown again: drawn at once, for the frames missed while it was hidden (a Mac's
+            // surface gives none while the system counts the window as hidden)
+            WindowEvent::Occluded(occluded) => {
+                let (draw, line) = self.window_watch.occluded(occluded, Instant::now());
+                if let Some(line) = line {
+                    log::info!("{line}");
+                }
+                if draw {
+                    screen.window.request_redraw();
+                }
+            }
             event => {
                 let Some(session) = session else { return };
                 // with a popover open, a press on the canvas only closes it (a panel alone lets it
@@ -762,6 +794,14 @@ impl ApplicationHandler for App {
         if self.screen.as_ref().is_some_and(|s| s.gpu.is_lost()) {
             self.gpu_lost(event_loop);
             return;
+        }
+        // the window gone full screen or back, by its key or the system's own (a Mac's green
+        // button): logged
+        if let Some(screen) = &self.screen {
+            let size = screen.window.inner_size();
+            if let Some(line) = self.window_watch.full_screen(screen.window.fullscreen().is_some(), size.into()) {
+                log::info!("{line}");
+            }
         }
         // the window's close went on with once the artwork was left without saving
         if std::mem::take(&mut self.close_asked) && self.leave_artwork(Some(questions::Then::Close)) {
@@ -966,6 +1006,7 @@ impl App {
         self.stroke_sound.follow(Some(&session), self.ui.plugins().makes_stroke_sound());
         let raw = screen.take_input();
         let mut leave_answer = None;
+        let laid_out = Instant::now();
         let output = screen.egui.egui_ctx().clone().run_ui(raw, |ui| {
             self.ui.show(ui, &session, &mut self.input);
             // opening: the gallery over it, growing from the artwork's picture
@@ -982,7 +1023,10 @@ impl App {
             // whether to leave the artwork without saving it, over everything
             leave_answer = leave_answer.or(self.leave_question.show(ui.ctx(), &mut self.ui.look));
         });
+        frame_parts::part("the interface", laid_out);
+        let pad = Instant::now();
         let pad_soon = self.studio_pad(&session);
+        frame_parts::part("the drawing pad", pad);
         let Some(screen) = self.screen.as_mut() else { return };
         self.again = screen.draw(Some(&session), self.started, output).map(|after| Instant::now() + after);
         if pad_soon {
@@ -1238,16 +1282,23 @@ impl App {
     fn sync_projection(&mut self, event_loop: &ActiveEventLoop) {
         let Some(screen) = &self.screen else { return };
         if !self.ui.project_canvas() {
-            self.projection = None;
+            if self.projection.take().is_some() {
+                log::info!("Project canvas: turned off");
+            }
             return;
         }
         if self.displays_seen.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
             return;
         }
         self.displays_seen = Some(Instant::now());
-        let second = projection::second_display(event_loop, &screen.window);
+        // the main window's display unknown (as some systems have it while the window is
+        // minimised): nothing changes, as a projection opened now could cover the main window's own
+        // display, with nothing left on screen to turn it off with
+        let Some(main) = screen.window.current_monitor() else { return };
+        let second = projection::other_display(event_loop.available_monitors(), &main);
         // gone, or the main window moved onto its display: opened again where it now goes
         if self.projection.as_ref().is_some_and(|p| Some(&p.monitor) != second.as_ref()) {
+            log::info!("Project canvas: its display is gone, or the main window is on it: closed");
             self.projection = None;
         }
         if self.projection.is_none()
@@ -1269,8 +1320,16 @@ impl App {
                 projection.window.request_redraw();
             }
             WindowEvent::RedrawRequested => projection.draw(&screen.gpu, self.session.as_deref()),
-            // closed there: Project canvas goes off
+            // shown again: drawn, for a frame missed while it was hidden
+            WindowEvent::Occluded(false) => projection.window.request_redraw(),
+            // closed there, or Escape pressed on it: Project canvas goes off
             WindowEvent::CloseRequested => {
+                log::info!("Project canvas: its window closed");
+                self.projection = None;
+                self.ui.stop_projecting();
+            }
+            WindowEvent::KeyboardInput { event: key, .. } if projection::closes(&key.logical_key, key.state) => {
+                log::info!("Project canvas: Escape pressed on its window");
                 self.projection = None;
                 self.ui.stop_projecting();
             }
@@ -1681,8 +1740,6 @@ impl App {
             let _ = made.join();
         }
         files::keep_brushes(&session);
-        let (brush, mask) = self.ui.colours.brush_and_mask();
-        files::keep_colours(brush, mask);
         let edits = session.edits();
         match Arc::clone(&session).save_to_leave(dir) {
             procraft_core::Leaving::Left => {
@@ -1696,6 +1753,15 @@ impl App {
                 }
                 false
             }
+            // the graphics stopped: nothing more can be saved, nor would staying save it; left as
+            // last saved (its folder never written over), and said so
+            procraft_core::Leaving::Lost { message } => {
+                log::warn!("left with the GPU device lost: {message}");
+                if then.is_some() {
+                    files::tell("The graphics stopped working", &message);
+                }
+                true
+            }
         }
     }
 
@@ -1708,8 +1774,6 @@ impl App {
             let _ = made.join();
         }
         files::keep_brushes(&session);
-        let (brush, mask) = self.ui.colours.brush_and_mask();
-        files::keep_colours(brush, mask);
         let edits = session.edits();
         match session.save(dir) {
             Ok(()) => {
@@ -1873,17 +1937,36 @@ mod tests {
     fn a_gpu_sharing_the_computers_memory_gives_the_layers_an_eighth_of_it() {
         use super::layers_on_gpu;
         const GB: u64 = 1 << 30;
-        // a graphics card: 2 GiB, whatever the computer has
-        assert_eq!(layers_on_gpu(false, Some(8 * GB)), 2 * GB);
-        assert_eq!(layers_on_gpu(false, None), 2 * GB);
+        // a graphics card whose memory isn't known: 2 GiB, whatever the computer has
+        assert_eq!(layers_on_gpu(false, Some(8 * GB), None), 2 * GB);
+        assert_eq!(layers_on_gpu(false, None, None), 2 * GB);
         // an integrated GPU: an eighth of the computer's memory, 512 MiB to 2 GiB (a laptop of 8 GB,
-        // as #341's, 1 GiB: a device of little memory to the canvas, at most 1280 MiB)
-        assert_eq!(layers_on_gpu(true, Some(8 * GB)), GB);
-        assert!(layers_on_gpu(true, Some(8 * GB)) <= 1280 << 20);
-        assert_eq!(layers_on_gpu(true, Some(4 * GB)), 512 << 20);
-        assert_eq!(layers_on_gpu(true, Some(2 * GB)), 512 << 20);
-        assert_eq!(layers_on_gpu(true, Some(16 * GB)), 2 * GB);
-        assert_eq!(layers_on_gpu(true, Some(64 * GB)), 2 * GB);
-        assert_eq!(layers_on_gpu(true, None), GB);
+        // as #341's, 1 GiB: a device of little memory to the canvas, at most 1280 MiB), whatever
+        // the system sets aside for it
+        assert_eq!(layers_on_gpu(true, Some(8 * GB), None), GB);
+        assert_eq!(layers_on_gpu(true, Some(8 * GB), Some(128 << 20)), GB);
+        assert!(layers_on_gpu(true, Some(8 * GB), None) <= 1280 << 20);
+        assert_eq!(layers_on_gpu(true, Some(4 * GB), None), 512 << 20);
+        assert_eq!(layers_on_gpu(true, Some(2 * GB), None), 512 << 20);
+        assert_eq!(layers_on_gpu(true, Some(16 * GB), None), 2 * GB);
+        assert_eq!(layers_on_gpu(true, Some(64 * GB), None), 2 * GB);
+        assert_eq!(layers_on_gpu(true, None, None), GB);
+    }
+
+    /// A graphics card's layers take half its own memory, as the system tells it: the report's GT
+    /// 710 (1 or 2 GB) took 2 GiB of layers, more than it had, and its frames waited on Windows
+    /// moving textures over the bus. Its 1 GB gives 512 MiB, 2 GB 1 GiB (both within the canvas's
+    /// device of little memory, 1280 MiB), and 4 GB or more 2 GiB as before.
+    #[test]
+    fn a_graphics_card_gives_the_layers_half_its_own_memory() {
+        use super::layers_on_gpu;
+        const GB: u64 = 1 << 30;
+        for memory in [Some(4 * GB), Some(128 * GB), None] {
+            assert_eq!(layers_on_gpu(false, memory, Some(GB)), 512 << 20);
+            assert_eq!(layers_on_gpu(false, memory, Some(2 * GB)), GB);
+            assert!(layers_on_gpu(false, memory, Some(2 * GB)) <= 1280 << 20);
+            assert_eq!(layers_on_gpu(false, memory, Some(4 * GB)), 2 * GB);
+            assert_eq!(layers_on_gpu(false, memory, Some(8 * GB)), 2 * GB);
+        }
     }
 }

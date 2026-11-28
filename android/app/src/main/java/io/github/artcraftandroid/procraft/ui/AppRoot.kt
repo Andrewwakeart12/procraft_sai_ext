@@ -107,7 +107,9 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
         }
         onDispose { vm.backdrops.canvasOnScreen = { androidx.compose.ui.geometry.Offset.Zero } }
     }
-    CompositionLocalProvider(LocalBackdrops provides vm.backdrops) {
+    // the menus panels draw in this window, over everything (see MenuLayer)
+    val menuLayer = androidx.compose.runtime.remember { MenuLayer() }
+    CompositionLocalProvider(LocalBackdrops provides vm.backdrops, LocalMenuLayer provides menuLayer) {
         // files dragged in from another app: pictures as layers, brushes into the library
         val activity = androidx.compose.ui.platform.LocalContext.current.activity()
         val dropped = androidx.compose.runtime.remember(vm) {
@@ -301,8 +303,7 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
                         SideBar(
                             vm,
                             // (a press on its glass never the canvas's, wherever it is and however it is turned)
-                            Modifier.collapseSlid(vm.barCollapsePlace(io.github.artcraftandroid.procraft.core.LayoutBar.SIDE_BAR), sideSlide, rootDensity)
-                                .then(lying).then(aside).then(fade).keepsItsTouches()
+                            Modifier.then(aside).then(fade).keepsItsTouches()
                                 .onGloballyPositioned {
                                     val b = it.boundsInRoot().translate(-keptClear.corner)
                                     vm.sideBarBounds = b
@@ -312,6 +313,10 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
                                         vm.tellBar(maxWidth.value, maxHeight.value, io.github.artcraftandroid.procraft.core.LayoutBar.SIDE_BAR, io.github.artcraftandroid.procraft.core.BarPlace(b.left / d, b.top / d, true), b.height / d, b.width / d)
                                     }
                                 },
+                            // (sliding into its side, or lying down: its glass with it, where it is drawn, not standing
+                            // where it is laid out with its foot off the screen's bottom)
+                            turn = Modifier.collapseSlid(vm.barCollapsePlace(io.github.artcraftandroid.procraft.core.LayoutBar.SIDE_BAR), sideSlide, rootDensity)
+                                .then(lying),
                             // standing against a side Edit layout took it to: mirrored to that side
                             right = sideMoved?.takeIf { it.vertical }?.let { vm.barTouching(io.github.artcraftandroid.procraft.core.LayoutBar.SIDE_BAR)?.right } ?: vm.rightHanded,
                             trackHeight = sideBar.track.dp,
@@ -613,6 +618,8 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
             PadMenu(vm, maxWidth)
             // a colour dragged out goes over everything
             DropDot(vm)
+            // and the panels' menus drawn in the window, as popups would be
+            MenuLayerHost(menuLayer)
         }
     }
 }

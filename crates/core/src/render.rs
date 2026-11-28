@@ -17,13 +17,78 @@ type Window = ndk::native_window::NativeWindow;
 type Window = crate::layer::Layer;
 
 pub(crate) fn run(shared: Arc<Shared>, window: Window) {
+    // a device lost while drawing: the lost canvas let go, a new device made (perhaps on OpenGL ES,
+    // see `device::lost`), and the artwork reopened on it from its last save; a canvas Vulkan
+    // couldn't make: a device made on OpenGL ES, and the canvas made there
+    let mut reopening = false;
+    loop {
+        let again = match draw_into(&shared, &window, reopening) {
+            Ended::Stopped => break,
+            Ended::Lost => crate::device::recover(&shared),
+            Ended::Failed(e) => crate::device::canvas_failed(&shared, &e) || told(&shared, &e),
+        };
+        if !again {
+            // nothing it held draws again: there is only the window's stop to wait for, the app
+            // told if no canvas was made (a device lost again and again as one was)
+            let mut st = shared.lock();
+            if st.canvas.is_none() && st.error.is_none() {
+                st.error = Some(procraft_gpu::GpuError::Lost.to_string());
+            }
+            while !st.stop {
+                shared.wake.wait(&mut st);
+            }
+            break;
+        }
+        reopening = true;
+    }
+    drop(window);
+}
+
+/// Why [`draw_into`] ended.
+enum Ended {
+    /// The session said stop (see [`crate::frame_loop::Ended::Stopped`]).
+    Stopped,
+    /// The device was lost (see [`crate::frame_loop::Ended::Lost`]), perhaps as the canvas was
+    /// made.
+    Lost,
+    /// The canvas couldn't be made on the device (as the error says), and the app isn't told yet:
+    /// Vulkan's, made on OpenGL ES instead where it can be (see `device::lost::canvas_failed`).
+    Failed(procraft_gpu::GpuError),
+}
+
+impl From<crate::frame_loop::Ended> for Ended {
+    fn from(ended: crate::frame_loop::Ended) -> Ended {
+        match ended {
+            crate::frame_loop::Ended::Stopped => Ended::Stopped,
+            crate::frame_loop::Ended::Lost => Ended::Lost,
+        }
+    }
+}
+
+/// The canvas couldn't be made (`e`), and nothing else is to be tried: the app is told. False (the
+/// window draws nothing again).
+fn told(shared: &Shared, e: &procraft_gpu::GpuError) -> bool {
+    shared.tell_canvas_failed(e);
+    false
+}
+
+/// Draws into `window` until the session stops, its device is lost, or its canvas can't be made on
+/// a backend that has another to try ([`Ended::Failed`]): on the session's device, or the app's, or
+/// one made for the window (`reopening`: after the session's was lost or refused its canvas, the
+/// artwork then opened again on it).
+fn draw_into(shared: &Arc<Shared>, window: &Window, reopening: bool) -> Ended {
+    // the session's own device lost (perhaps while the app was away): a new one first
+    if shared.lock().gpu.as_ref().is_some_and(Gpu::is_lost) {
+        return Ended::Lost;
+    }
     let own = shared.lock().gpu.as_ref().map(|g| g.instance.clone());
     // the app's device (waited for while it is being made), else one made for this window and
     // kept for every artwork after
     let mut kept = crate::device::kept();
     // one lost holds and draws nothing: this artwork makes a new one, and opens as last saved
     if kept.as_ref().is_some_and(Gpu::is_lost) {
-        log::warn!("the GPU device was lost: making a new one");
+        let count = kept.as_ref().map_or(0, crate::device::lost);
+        log::warn!("the GPU device was lost ({count} lost this run): making a new one");
         *kept = None;
     }
     // where to make a device from, if there is none to draw with
@@ -42,12 +107,12 @@ pub(crate) fn run(shared: Arc<Shared>, window: Window) {
     let choosing = own.is_none() && kept.is_none();
     let mut tries = 0;
     let mut surface = loop {
-        match crate::window::create_surface(&instance, &window) {
+        match crate::window::create_surface(&instance, window) {
             Ok(s) => break s,
             Err(e) => {
                 let next =
                     (choosing && tries + 1 < count).then(|| Gpu::instance_after((from + tries + 1) % count)).flatten();
-                let Some(next) = next else { return fail(&shared, e) };
+                let Some(next) = next else { return fail(shared, e) };
                 log::warn!("the window's surface: {e}; trying the next backend");
                 tries += 1;
                 instance = next;
@@ -63,6 +128,9 @@ pub(crate) fn run(shared: Arc<Shared>, window: Window) {
         // window (see `Gpu::instance_after`, `device::first_backend`)
         loop {
             let backend = (from + tries) % count;
+            if reopening {
+                log::warn!("making a new GPU device on {}", Gpu::backend_name(backend));
+            }
             crate::device::trying(backend);
             match Gpu::for_surface(instance.clone(), &surface) {
                 Ok(gpu) => {
@@ -79,12 +147,12 @@ pub(crate) fn run(shared: Arc<Shared>, window: Window) {
                         let next = if tries < count { Gpu::instance_after((from + tries) % count) } else { None };
                         let Some(next) = next else { break None };
                         log::warn!("{why}; trying the next backend");
-                        match crate::window::create_surface(&next, &window) {
+                        match crate::window::create_surface(&next, window) {
                             Ok(s) => break Some((next, s)),
                             Err(e) => why = format!("the window's surface: {e}"),
                         }
                     };
-                    let Some((next, s)) = made else { return fail(&shared, why) };
+                    let Some((next, s)) = made else { return fail(shared, why) };
                     surface = s;
                     instance = next;
                 }
@@ -92,18 +160,48 @@ pub(crate) fn run(shared: Arc<Shared>, window: Window) {
         }
     };
     drop(kept);
-    if let Some(gpu) = device {
-        // it holds the session's layers from now on
-        shared.lock().gpu.get_or_insert(gpu);
+    // (reopening on one made meanwhile for the session, as an export's)
+    let device = device.or_else(|| reopening.then(|| shared.lock().gpu.clone()).flatten());
+    match device {
+        // the session's canvas let go with its lost device: the artwork reopened from its last save
+        // on the new one (which it holds from then on)
+        Some(gpu) if reopening => {
+            let backend = gpu.backend();
+            match shared.reopen_after_loss(gpu) {
+                Ok(()) => log::warn!("the artwork reopened from its last save on the new GPU device ({backend:?})"),
+                Err(e) => return fail(shared, e.to_string()),
+            }
+        }
+        Some(gpu) => {
+            // it holds the session's layers from now on
+            shared.lock().gpu.get_or_insert(gpu);
+        }
+        None => {}
     }
-    shared.make_canvas();
+    // (reopened, the canvas is made already, or told)
+    if !reopening {
+        // a canvas that can't be made isn't told yet: a device lost making it is made anew (the
+        // artwork opened on the next as it was), and one Vulkan refuses is made on OpenGL ES, before
+        // the app says the device can't draw it
+        match shared.make_canvas_untold() {
+            Ok(()) => {}
+            Err(procraft_gpu::GpuError::Lost) => return Ended::Lost,
+            Err(e) => {
+                let retried = shared.lock().gpu.as_ref().is_some_and(|gpu| crate::device::canvas_retried(gpu, &e));
+                if retried {
+                    return Ended::Failed(e);
+                }
+                shared.tell_canvas_failed(&e);
+            }
+        }
+    }
     let queue = {
         let mut st = shared.lock();
         st.reconfigure = true;
         st.needs_frame = true;
         st.gpu.as_ref().map(|g| (g.queue.clone(), g.clone()))
     };
-    let Some((queue, gpu)) = queue else { return };
+    let Some((queue, gpu)) = queue else { return Ended::Stopped };
 
     let mut screen = WindowScreen {
         surface,
@@ -115,14 +213,15 @@ pub(crate) fn run(shared: Arc<Shared>, window: Window) {
         refreshes: crate::window::Refreshes::start(),
     };
     let mut pipelines_kept = false;
-    crate::frame_loop::draw_loop(&shared, &mut screen, || {
+    let ended = crate::frame_loop::draw_loop(shared, &mut screen, || {
         showing.shown();
         if !std::mem::replace(&mut pipelines_kept, true) {
-            keep_pipelines(&shared);
+            keep_pipelines(shared);
         }
     });
+    // (the window's surface let go before another is made on it)
     drop(screen);
-    drop(window);
+    ended.into()
 }
 
 /// The window's surface, as the render loop draws into it: its capabilities asked once (they last
@@ -173,9 +272,9 @@ impl crate::frame_loop::Screen for WindowScreen {
 
     fn gpu_idle(&mut self) -> bool {
         // looked at, never waited on: a wait with a timeout lost the device on a tablet's driver
-        // (one without, as the canvas's own, never did)
-        let now = wgpu::PollType::Wait { submission_index: None, timeout: Some(Duration::ZERO) };
-        self.gpu.is_lost() || self.gpu.device.poll(now).is_ok()
+        // (one without, as the canvas's own, never did); and a wait of no time panicked in wgpu as
+        // another thread sent work, stopping the renderer (see `Gpu::idle`)
+        self.gpu.idle()
     }
 }
 
@@ -212,7 +311,10 @@ pub(crate) fn project(shared: Arc<Shared>, window: Window) {
     };
     let surface = match crate::window::create_surface(&instance, &window) {
         Ok(s) => s,
-        Err(e) => return fail(&shared, e),
+        Err(e) => {
+            fail(&shared, e);
+            return;
+        }
     };
     let Some(queue) = shared.lock().gpu.as_ref().map(|g| g.queue.clone()) else { return };
     let mut config: Option<wgpu::SurfaceConfiguration> = None;
@@ -307,7 +409,8 @@ pub(crate) fn project(shared: Arc<Shared>, window: Window) {
     drop(window);
 }
 
-fn fail(shared: &Shared, reason: String) {
+fn fail(shared: &Shared, reason: String) -> Ended {
     log::error!("render thread: {reason}");
     shared.lock().error = Some(reason);
+    Ended::Stopped
 }

@@ -3,10 +3,11 @@
 //! Smoothing). Rows the desktop can't do yet show dimmed, as the Android app's own rows still to
 //! come do. Share writes the artwork to a file.
 
+use crate::scroll::ScrollArea;
 use std::collections::HashMap;
 use std::time::Instant;
 
-use egui::{Align2, Color32, Id, Order, Painter, Pos2, Rect, ScrollArea, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
+use egui::{Align2, Color32, Id, Order, Painter, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 use procraft_core::{
     PanelRow, PluginAction, PluginControl, PluginInfo, PluginPanel, PluginSlider, PluginSource, Plugins,
     plugin_slider_along, plugin_slider_at, plugin_slider_choice, plugin_slider_choices, plugin_slider_chosen,
@@ -1813,6 +1814,11 @@ pub enum PanelTouch {
     Touch(u32, f32),
     /// A row of the plugin's texture control kept under `.0` clicked: its Textures sheet opens.
     Textures(String),
+    /// A curve row `row` changed: `points` is its whole curve, x and y flat.
+    Curve {
+        row: u32,
+        points: Vec<f32>,
+    },
     Close,
 }
 
@@ -1836,11 +1842,16 @@ fn panel_row_height(painter: &Painter, row: &PanelRow, inside: f32) -> f32 {
             wrapped(painter, text, 15.0, Weight::Regular, Color32::WHITE, inside - 32.0).size().y + 22.0
         }
         PanelRow::Slider { .. } => SLIDE_HEIGHT,
+        // its label, then its curve under it
+        PanelRow::Curve { .. } => CURVE_ROW_HEIGHT,
         // its label, then its brushes under it
         PanelRow::Brushes { .. } => BRUSHES_ROW_HEIGHT,
         _ => ROW_HEIGHT,
     }
 }
+
+/// A plugin panel's row of pressure curve: its label above a box the curve is drawn in.
+const CURVE_ROW_HEIGHT: f32 = 120.0;
 
 /// A plugin panel's row of brushes: how tall, how big each brush's disc is and how far apart.
 const BRUSHES_ROW_HEIGHT: f32 = 86.0;
@@ -1965,6 +1976,7 @@ pub fn plugin_panel(
     plugins: &Plugins,
     panel: &PluginPanel,
     held: &mut Option<(usize, f32)>,
+    curves: &mut HashMap<u32, crate::curve::CurveEditor>,
     backdrops: &mut Vec<f32>,
     strokes: &Strokes,
 ) -> Option<PanelTouch> {
@@ -2214,6 +2226,39 @@ pub fn plugin_panel(
                                     if tapped(ui) {
                                         asked = Some(PanelTouch::Textures(key.clone()));
                                     }
+                                }
+                            }
+                            // its label, then its curve in a box of its own, drawn and edited as
+                            // the brush studio's is; the whole curve is told back when it changes
+                            PanelRow::Curve { label, points } => {
+                                text(
+                                    &painter,
+                                    pos2(cell.left() + 16.0, cell.top() + 11.0),
+                                    Align2::LEFT_TOP,
+                                    label,
+                                    15.0,
+                                    Weight::Regular,
+                                    argb(ACTIONS_ROW),
+                                );
+                                let square = Rect::from_min_size(
+                                    pos2(cell.left() + 16.0, cell.top() + 27.0),
+                                    vec2(cell.width() - 32.0, cell.height() - 34.0),
+                                );
+                                let mut curve: Vec<[f32; 2]> = points.chunks_exact(2).map(|p| [p[0], p[1]]).collect();
+                                let editor = curves.entry(row_at).or_default();
+                                let changed = editor.show(
+                                    ui,
+                                    square,
+                                    &mut curve,
+                                    &crate::curve::STUDIO,
+                                    &format!("plugin {row_at}"),
+                                );
+                                let changed = editor.menu(ui.ctx(), &mut curve) || changed;
+                                if changed {
+                                    asked = asked.take().or(Some(PanelTouch::Curve {
+                                        row: row_at,
+                                        points: curve.iter().flatten().copied().collect(),
+                                    }));
                                 }
                             }
                         }
@@ -2549,6 +2594,7 @@ mod tests {
         let rect = Rect::from_min_size(pos2(left, top), vec2(PANEL_WIDTH, 300.0));
         let point = crate::chrome::scaled_from(rect.min, scale) * at(rect);
         let (mut time, mut asked, mut held) = (0.0, None, None);
+        let mut curves = HashMap::new();
         let press = |pos, pressed| Event::PointerButton {
             pos,
             button: PointerButton::Primary,
@@ -2577,6 +2623,7 @@ mod tests {
                     &Plugins::new(),
                     &panel,
                     &mut held,
+                    &mut curves,
                     &mut Vec::new(),
                     &Strokes::new(),
                 ));
@@ -2647,6 +2694,7 @@ mod tests {
         frames.push(vec![touch(egui::TouchPhase::End, end), button(end, false), Event::PointerGone]);
         frames.push(Vec::new());
         let (mut time, mut asked, mut held) = (0.0, None, None);
+        let mut curves = HashMap::new();
         for events in frames {
             time += 1.0 / 60.0;
             let raw = RawInput {
@@ -2662,6 +2710,7 @@ mod tests {
                     &Plugins::new(),
                     &panel,
                     &mut held,
+                    &mut curves,
                     &mut Vec::new(),
                     &Strokes::new(),
                 ));
@@ -3321,9 +3370,8 @@ mod tests {
 
     #[test]
     fn the_plugins_page_scrolls_with_a_pen_dragged_up_it_as_a_touch_or_as_the_mouse_pointer() {
-        // how far up a pen dragged 200 points up the first card takes the second card's name, the
-        // interface told it is on a touch screen first if `told` (egui drags a list only once it
-        // has had a touch, from the frame after)
+        // How far a 200 point drag on the first card takes the second card's name, with or
+        // without the input layer first marking the device as a touch screen.
         let scrolled = |touches: bool, told: bool| {
             let (mut page, dir) = with_store(&format!("scroll-{touches}-{told}"));
             page.prefs.plugins = Plugins::with_bundled(dir.to_string_lossy().into_owned());
@@ -3349,8 +3397,8 @@ mod tests {
         // the system's pen, which has touched before: its touches drag the list
         let by_touch = scrolled(true, true);
         assert!(by_touch > 150.0, "{by_touch}");
-        // a tablet's pen moving the mouse pointer: egui drags a list only on a touch screen
-        assert_eq!(scrolled(false, false), 0.0, "the mouse pointer alone");
+        let by_mouse = scrolled(false, false);
+        assert!(by_mouse > 150.0, "mouse drag only moved the list {by_mouse} points");
         let by_pointer = scrolled(false, true);
         assert!(by_pointer > 150.0, "{by_pointer}");
     }

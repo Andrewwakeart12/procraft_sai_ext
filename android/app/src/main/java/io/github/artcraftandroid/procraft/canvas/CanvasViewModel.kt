@@ -296,13 +296,14 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * The second colour (0xRRGGBB), beside the current one in the colour panel: swapped with it,
-     * and mixed in by brushes whose colour dynamics say so.
+     * and mixed in by brushes whose colour dynamics say so. Kept for the next start with the others.
      */
     var secondaryRgb: Int
         get() = secondaryState
         private set(v) {
             secondaryState = v
             pushSecondary()
+            keptColours.keepSecond(keptOfSecond(v))
         }
 
     private fun pushSecondary() {
@@ -334,22 +335,34 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      */
     private var otherColour = floatArrayOf(0f, 0f, 0f)
 
+    /**
+     * The brush colour, the masks' and the second colour, kept by the shared core in their file as
+     * each changes, so the next start finds them however this run ends (a force-stop or a kill runs
+     * no onStop).
+     */
+    private val keptColours = io.github.artcraftandroid.procraft.core.KeptColours.open(File(app.filesDir, "colour").path)
+
     init {
+        // the colours earlier versions kept in the preferences (as the app went into the background), once
+        if (!keptColours.wasKept() && interfacePrefs.contains(KEPT_HUE)) {
+            val brush = listOf(KEPT_HUE, KEPT_SATURATION, KEPT_BRIGHTNESS).zip(listOf(DEFAULT_HUE, 1f, 1f)).map { (key, first) -> interfacePrefs.getFloat(key, first) }
+            val mask = listOf(KEPT_MASK_HUE, KEPT_MASK_SATURATION, KEPT_MASK_BRIGHTNESS).map { interfacePrefs.getFloat(it, 0f) }
+            keptColours.keep(brush, mask)
+        }
         // the colours as they were last left
-        hue = interfacePrefs.getFloat(KEPT_HUE, DEFAULT_HUE).coerceIn(0f, 1f)
-        saturation = interfacePrefs.getFloat(KEPT_SATURATION, 1f).coerceIn(0f, 1f)
-        brightness = interfacePrefs.getFloat(KEPT_BRIGHTNESS, 1f).coerceIn(0f, 1f)
-        otherColour = listOf(KEPT_MASK_HUE, KEPT_MASK_SATURATION, KEPT_MASK_BRIGHTNESS).map { interfacePrefs.getFloat(it, 0f).coerceIn(0f, 1f) }.toFloatArray()
+        val (h, s, v) = keptColours.brush()
+        hue = h
+        saturation = s
+        brightness = v
+        otherColour = keptColours.mask().toFloatArray()
+        secondaryState = secondRgbOf(keptColours.second())
     }
 
-    /** Keeps the brush colour and the masks' for the next session. */
+    /** Keeps the brush colour and the masks' for the next start (the core writes them soon, off this thread). */
     private fun keepColour() {
-        val now = floatArrayOf(hue, saturation, brightness)
-        val (brush, mask) = if (onMask) otherColour to now else now to otherColour
-        interfacePrefs.edit()
-            .putFloat(KEPT_HUE, brush[0]).putFloat(KEPT_SATURATION, brush[1]).putFloat(KEPT_BRIGHTNESS, brush[2])
-            .putFloat(KEPT_MASK_HUE, mask[0]).putFloat(KEPT_MASK_SATURATION, mask[1]).putFloat(KEPT_MASK_BRIGHTNESS, mask[2])
-            .apply()
+        val now = listOf(hue, saturation, brightness)
+        val other = otherColour.toList()
+        if (onMask) keptColours.keep(other, now) else keptColours.keep(now, other)
     }
 
     /**
@@ -361,8 +374,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         if (mask == onMask) return
         onMask = mask
         val now = floatArrayOf(hue, saturation, brightness)
-        setColor(otherColour[0], otherColour[1], otherColour[2])
+        val next = otherColour
+        // set aside first: the colour kept as it changes pairs the right two
         otherColour = now
+        setColor(next[0], next[1], next[2])
     }
 
     /** The colour panel's mode, kept from one session to the next. */
@@ -684,8 +699,24 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     private val failureWatch = WhileNeeded(viewModelScope, SAVE_FAILURE_POLL_MS, Dispatchers.IO) {
         val s = session ?: return@WhileNeeded false
         s.takeSaveFailure()?.let { told(Result.failure(Exception(it))) }
+        // opened again from its folder after the graphics stopped: its layers read again
+        val reopened = s.reopenedAfterLoss()
+        if (reopened != reopenedSeen) withContext(Dispatchers.Main) { if (session === s) reopenedAgain(reopened) }
         s.takeFailure()?.let { withContext(Dispatchers.Main) { showNotice(it, warning = true) } }
         session === s && s.editsSaved() != s.edits()
+    }
+
+    /** How many times the open artwork was opened again after the graphics stopped, as last read. */
+    private var reopenedSeen = 0uL
+
+    /** The open artwork was opened again from its folder after the graphics stopped ([count] times): its layers, thumbnails and undo state read again. */
+    private fun reopenedAgain(count: ULong) {
+        reopenedSeen = count
+        thumbnails.clear()
+        thumbnailVersions.clear()
+        refresh()
+        refreshView()
+        if (layersShown) refreshThumbnails()
     }
 
     /**
@@ -2060,14 +2091,16 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * The sample strokes in [previews], the last drawn last: past [previewsMost] (by the device's
-     * memory, the core's brushPreviewsKept) the first go, a row showing one drawing it again from
-     * the core's packed copy. Kept all, every set looked through held some 100 MB of pictures.
+     * memory and what it has available as each is kept, see [previewBitmapsKept]) the first go, a row
+     * showing one drawing it again from the core's packed copy. Kept all, every set looked through
+     * held some 100 MB of pictures.
      */
     private val previewOrder = ArrayDeque<String>()
-    private val previewsMost by lazy {
+
+    private fun previewsMost(): Int {
         val memory = android.app.ActivityManager.MemoryInfo()
         getApplication<Application>().getSystemService(android.app.ActivityManager::class.java)?.getMemoryInfo(memory)
-        io.github.artcraftandroid.procraft.core.brushPreviewsKept(memory.totalMem.coerceAtLeast(0).toULong(), 530u, 162u).toInt()
+        return previewBitmapsKept(memory.totalMem, memory.availMem)
     }
 
     /** [bitmap] kept as brush [key]'s sample stroke, the oldest let go past the most kept. */
@@ -2076,7 +2109,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         previews[key] = bitmap
         previewOrder.remove(key)
         previewOrder.addLast(key)
-        while (previewOrder.size > previewsMost) {
+        val most = previewsMost()
+        while (previewOrder.size > most) {
             val old = previewOrder.removeFirst()
             previews.remove(old)
             shadedNames.remove(old)
@@ -2089,6 +2123,23 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         shadedNames.clear()
         previewOrder.clear()
     }
+
+    /**
+     * The library closed, its lists standing as [scroll] says (kept for when it opens again on the same set): the core
+     * lets go of the canvas its sample strokes are drawn on (100 MB and more of the GPU's memory after a heavy set),
+     * made again for the next. The pictures stay, so it opens again at once.
+     */
+    fun libraryClosed(scroll: io.github.artcraftandroid.procraft.core.LibraryScroll?) {
+        val s = session ?: return
+        scroll?.let { s.libraryClosed(it) }
+        viewModelScope.launch(Dispatchers.Default) { s.letGoOfPreviews() }
+    }
+
+    /**
+     * Where the library's lists start as it opens: as they stood when it last closed, if it closed on the set it
+     * shows now; else none, and the shown set and the brush in use are scrolled into sight.
+     */
+    fun libraryStart(): io.github.artcraftandroid.procraft.core.LibraryScroll? = session?.libraryOpens(shownSet)
 
     /** Counts the library's changes: a sample stroke asked for before the last one isn't kept. */
     var previewRound by androidx.compose.runtime.mutableIntStateOf(0)
@@ -2138,7 +2189,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * Puts [copy] (premultiplied, as kept here) on the system's clipboard in place of what it held: a
-     * PNG other apps paste, its transparency kept, from the app's files. Made off the main thread, as
+     * PNG other apps paste, its transparency kept, from the app's files, marked sensitive so keyboards
+     * don't keep it in clipboards of their own (see [markedAsPictureCopy]). Made off the main thread, as
      * a big canvas takes a moment. Whatever goes wrong on the way (a picture too big to make, a
      * system that refuses it) costs only other apps' paste, told once: the copy stays here to paste.
      */
@@ -2162,7 +2214,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 val superseded = turn != clipTurn
                 val uri = if (written && !superseded) runCatching { androidx.core.content.FileProvider.getUriForFile(app, app.packageName + ".files", file) }.getOrNull() else null
                 val board = systemClipboard
-                val put = uri != null && board != null && runCatching { board.setPrimaryClip(android.content.ClipData.newUri(app.contentResolver, "Picture", uri)) }.isSuccess
+                val put = uri != null && board != null && runCatching { board.setPrimaryClip(markedAsPictureCopy(android.content.ClipData.newUri(app.contentResolver, "Picture", uri))) }.isSuccess
                 if (put) {
                     clipUri = uri
                     clipPutAt = runCatching { board?.primaryClipDescription?.timestamp }.getOrNull()
@@ -3782,6 +3834,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                     resumeTracking()
                     leaveUnsaved = LeaveUnsaved(outcome.title, outcome.message, then)
                 }
+                is io.github.artcraftandroid.procraft.core.Leaving.Lost -> {
+                    // the graphics stopped: nothing more can be saved, nor would staying save it; left
+                    // as last saved (its folder never written over), and said so once
+                    leave(s, dir, saved = false, then)
+                    message = outcome.message
+                }
             }
         }
     }
@@ -3824,7 +3882,6 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             }
             GalleryZoom(c, canvasPlace(s, s.viewMatrix()), opening = false, picture = picture, turns = turns)
         }
-        keepColour()
         // a plugin's panel goes with the artwork it was open over
         closePluginPanel()
         val lapse = timeLapse
@@ -4110,7 +4167,6 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Saves the open artwork where it is (the app going into the background). */
     fun saveNow() {
-        keepColour()
         val s = session ?: return
         val dir = artworkDir ?: return
         noteTime()
@@ -4171,6 +4227,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         if (!brushesLoaded) loadBrushes(s)
         s.useColourHistory(colourHistory)
         session = s
+        reopenedSeen = s.reopenedAfterLoss()
         val model = s.modelInfo()
         modelOpen = model != null
         textureSets = model?.textureSets ?: emptyList()
@@ -8135,6 +8192,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         // recoloring, the area under the reticle takes the new colour
         val s = session
         if (recoloring && s != null) pourLater("colour") { s.recolorColour(r, g, b) }
+        keepColour()
     }
 
     private var naming: kotlinx.coroutines.Job? = null
@@ -10499,6 +10557,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         const val STUDIO_PREVIEW_DELAY_MS = 60L
         /** The first colour: a saturated blue. */
         const val DEFAULT_HUE = 0.59f
+        /** Where earlier versions kept the colours (now in the core's file): read once, to carry them over. */
         const val KEPT_HUE = "colour.hue"
         const val KEPT_SATURATION = "colour.saturation"
         const val KEPT_BRIGHTNESS = "colour.brightness"
